@@ -116,6 +116,7 @@ const PRESET_ORDER = [
   'Atlas Cloud',
   'Azure OpenAI',
   'Bankr',
+  'Cloudflare Workers AI',
   'DeepSeek',
   'Codex OAuth',
   'xAI OAuth (Grok)',
