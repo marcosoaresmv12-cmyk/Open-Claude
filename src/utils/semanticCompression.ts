@@ -226,10 +226,16 @@ export function findOptimalConfig(
   text: string,
   targetTokens: number,
 ): CompressionConfig | null {
-  for (let attempt = 0.5; attempt <= 1; attempt += 0.1) {
-    const config: CompressionConfig = { targetRatio: attempt, preserveMeaning: true }
-    const result = semanticCompress(text, config)
+  // Try progressively more aggressive compression strategies.
+  // Each tier activates different compression methods, so results actually differ.
+  const strategies: CompressionConfig[] = [
+    { targetRatio: 0.7, preserveMeaning: true },
+    { targetRatio: 0.5, preserveMeaning: true, aggressive: true },
+    { targetRatio: 0.5, preserveMeaning: false, aggressive: true },
+  ]
 
+  for (const config of strategies) {
+    const result = semanticCompress(text, config)
     if (result.compressedTokens <= targetTokens) {
       return config
     }
