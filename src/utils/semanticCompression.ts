@@ -87,7 +87,7 @@ function isCodeLike(text: string): boolean {
 }
 
 function removeRedundantPhrases(text: string, preserveMeaning: boolean): string {
-  if (preserveMeaning) {
+  if (!preserveMeaning) {
     for (const [pattern, replacement] of REDUNDANT_PATTERNS) {
       text = text.replace(pattern, replacement as string)
     }
@@ -160,7 +160,7 @@ export function semanticCompress(
   const compressedTokens = roughTokenCountEstimation(compressed)
   const actualRatio = originalTokens > 0 ? compressedTokens / originalTokens : 1
   
-  if (actualRatio < targetRatio) {
+  if (actualRatio > targetRatio) {
     if (preserveMeaning) {
       // When preserving meaning, skip template rewriting which replaces
       // quoted strings, numeric IDs, and long tokens with generic placeholders.
@@ -225,23 +225,15 @@ export function batchCompress(
 export function findOptimalConfig(
   text: string,
   targetTokens: number,
-): CompressionConfig {
-  let ratio = 0.9
-  let bestConfig: CompressionConfig = { targetRatio: ratio }
-  let bestTokens = roughTokenCountEstimation(text)
-  
+): CompressionConfig | null {
   for (let attempt = 0.5; attempt <= 1; attempt += 0.1) {
     const config: CompressionConfig = { targetRatio: attempt, preserveMeaning: true }
     const result = semanticCompress(text, config)
-    
+
     if (result.compressedTokens <= targetTokens) {
-      bestConfig = config
-      bestTokens = result.compressedTokens
-      ratio = attempt
-    } else {
-      break
+      return config
     }
   }
-  
-  return bestConfig
+
+  return null
 }
