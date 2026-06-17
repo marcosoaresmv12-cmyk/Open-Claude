@@ -44,6 +44,27 @@ const GREP_SEMANTIC: CommandSemantic = (exitCode, _stdout, _stderr) => ({
 })
 
 /**
+ * Linter / test-runner semantic: 0 = clean, 1 = violations or test failures
+ * REPORTED (not a tool crash), 2+ = genuine tool error.
+ *
+ * Tools like ruff, eslint, tsc, pytest, jest, mypy, flake8 and prettier exit 1
+ * to signal "I ran fine and found problems". Treating that as a tool error
+ * makes the model retry the identical command instead of reading the report.
+ */
+const LINTER_TEST_SEMANTIC: CommandSemantic = (exitCode, _stdout, _stderr) => ({
+  isError: exitCode >= 2,
+  message:
+    exitCode === 1 ? 'Violations or test failures reported' : undefined,
+})
+
+/**
+ * Wrapper/runner commands that delegate to an underlying tool whose exit code
+ * we actually care about. e.g. `uvx ruff check .` exits with ruff's code.
+ * Lowercase, without .exe (extractBaseCommand normalizes before lookup).
+ */
+const WRAPPER_COMMANDS: Set<string> = new Set(['uvx', 'npx', 'bunx'])
+
+/**
  * Command-specific semantics for external executables.
  * Keys are lowercase command names WITHOUT .exe suffix.
  *
@@ -91,23 +112,92 @@ const COMMAND_SEMANTICS: Map<string, CommandSemantic> = new Map([
             : undefined,
     }),
   ],
+
+  // Linters & test-runners: exit 1 = violations/test failures reported (not a
+  // tool crash), exit 2+ = genuine tool error. See LINTER_TEST_SEMANTIC.
+  // Resolved through wrapper unwrapping (uvx/npx/bunx) too.
+  ['ruff', LINTER_TEST_SEMANTIC],
+  ['eslint', LINTER_TEST_SEMANTIC],
+  ['tsc', LINTER_TEST_SEMANTIC],
+  ['pytest', LINTER_TEST_SEMANTIC],
+  ['jest', LINTER_TEST_SEMANTIC],
+  ['vitest', LINTER_TEST_SEMANTIC],
+  ['mypy', LINTER_TEST_SEMANTIC],
+  ['flake8', LINTER_TEST_SEMANTIC],
+  ['prettier', LINTER_TEST_SEMANTIC],
 ])
 
 /**
+ * Normalize a single token to a bare command name: strip surrounding quotes,
+ * any directory path, and a trailing `.exe`, then lowercase.
+ */
+function normalizeToken(token: string): string {
+  // Strip surrounding quotes if command was invoked as & "grep.exe"
+  const unquoted = token.replace(/^["']|["']$/g, '')
+  // Strip path: C:\bin\grep.exe → grep.exe, .\rg.exe → rg.exe
+  const basename = unquoted.split(/[\\/]/).pop() || unquoted
+  // Strip .exe suffix (Windows is case-insensitive)
+  return basename.toLowerCase().replace(/\.exe$/, '')
+}
+
+/**
+ * Strip leading well-known wrapper/runner tokens so the underlying tool name is
+ * returned. e.g. `uvx ruff check .` → ruff, `python -m pytest` → pytest,
+ * `pnpm exec tsc` → tsc. Conservative: only unwraps recognized runners.
+ */
+function unwrapBaseCommand(tokens: string[]): string {
+  const normalized = tokens.map(normalizeToken)
+  let i = 0
+  while (i < normalized.length) {
+    const token = normalized[i]
+    if (token === undefined) {
+      break
+    }
+
+    // `python -m pytest`, `python3 -m pytest`, `py -m pytest`
+    if (
+      (token === 'python' || token === 'python3' || token === 'py') &&
+      normalized[i + 1] === '-m'
+    ) {
+      i += 2
+      continue
+    }
+
+    // `pnpm exec tsc`, `yarn exec eslint`, `bun x vitest`
+    if (
+      (token === 'pnpm' || token === 'yarn' || token === 'bun') &&
+      (normalized[i + 1] === 'exec' || normalized[i + 1] === 'x')
+    ) {
+      i += 2
+      continue
+    }
+
+    // `uvx ruff`, `npx eslint`, `bunx vitest` (and wrapper flags like `npx --yes`)
+    if (WRAPPER_COMMANDS.has(token)) {
+      i += 1
+      while (normalized[i]?.startsWith('-')) {
+        i += 1
+      }
+      continue
+    }
+
+    break
+  }
+
+  return normalized[i] || normalized[0] || ''
+}
+
+/**
  * Extract the command name from a single pipeline segment.
- * Strips leading `&` / `.` call operators and `.exe` suffix, lowercases.
+ * Strips leading `&` / `.` call operators, unwraps well-known runners
+ * (uvx/npx/bunx/python -m/pnpm exec), and normalizes the resulting token.
  */
 function extractBaseCommand(segment: string): string {
   // Strip PowerShell call operators: & "cmd", . "cmd"
   // (& and . at segment start followed by whitespace invoke the next token)
   const stripped = segment.trim().replace(/^[&.]\s+/, '')
-  const firstToken = stripped.split(/\s+/)[0] || ''
-  // Strip surrounding quotes if command was invoked as & "grep.exe"
-  const unquoted = firstToken.replace(/^["']|["']$/g, '')
-  // Strip path: C:\bin\grep.exe → grep.exe, .\rg.exe → rg.exe
-  const basename = unquoted.split(/[\\/]/).pop() || unquoted
-  // Strip .exe suffix (Windows is case-insensitive)
-  return basename.toLowerCase().replace(/\.exe$/, '')
+  const tokens = stripped.split(/\s+/).filter(t => t.length > 0)
+  return unwrapBaseCommand(tokens)
 }
 
 /**

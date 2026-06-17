@@ -26,6 +26,22 @@ const DEFAULT_SEMANTIC: CommandSemantic = (exitCode, _stdout, _stderr) => ({
 })
 
 /**
+ * Linter / test-runner semantic: 0 = clean, 1 = violations or test failures
+ * REPORTED (not a tool crash), 2+ = genuine tool error (bad config, internal
+ * crash, file not found, etc.).
+ *
+ * Tools like ruff, eslint, tsc, pytest, jest, mypy, flake8 and prettier exit 1
+ * to signal "I ran fine and found problems" — the violations/failures are in
+ * the output. Treating that as a tool error makes the model retry the identical
+ * command instead of reading the report.
+ */
+const LINTER_TEST_SEMANTIC: CommandSemantic = (exitCode, _stdout, _stderr) => ({
+  isError: exitCode >= 2,
+  message:
+    exitCode === 1 ? 'Violations or test failures reported' : undefined,
+})
+
+/**
  * Command-specific semantics
  */
 const COMMAND_SEMANTICS: Map<string, CommandSemantic> = new Map([
@@ -84,8 +100,34 @@ const COMMAND_SEMANTICS: Map<string, CommandSemantic> = new Map([
     }),
   ],
 
+  // Linters & test-runners: exit 1 = violations/test failures reported (not a
+  // tool crash), exit 2+ = genuine tool error. See LINTER_TEST_SEMANTIC.
+  ['ruff', LINTER_TEST_SEMANTIC],
+  ['eslint', LINTER_TEST_SEMANTIC],
+  ['tsc', LINTER_TEST_SEMANTIC],
+  ['pytest', LINTER_TEST_SEMANTIC],
+  ['jest', LINTER_TEST_SEMANTIC],
+  ['vitest', LINTER_TEST_SEMANTIC],
+  ['mypy', LINTER_TEST_SEMANTIC],
+  ['flake8', LINTER_TEST_SEMANTIC],
+  ['prettier', LINTER_TEST_SEMANTIC],
+
   // wc, head, tail, cat, etc.: these typically only fail on real errors
   // so we use default semantics
+])
+
+/**
+ * Wrapper/runner commands that delegate to an underlying tool whose exit code
+ * we actually care about. e.g. `uvx ruff check .` exits with ruff's code, so we
+ * must look past `uvx` to find `ruff` for semantics.
+ *
+ * Kept deliberately small and well-known to avoid mis-resolving. Anything not
+ * listed here falls back to current behavior (the first token is the command).
+ */
+const WRAPPER_COMMANDS: Set<string> = new Set([
+  'uvx',
+  'npx',
+  'bunx',
 ])
 
 /**
@@ -99,10 +141,66 @@ function getCommandSemantic(command: string): CommandSemantic {
 }
 
 /**
- * Extract just the command name (first word) from a single command string.
+ * Strip leading well-known wrapper/runner tokens so the underlying tool name is
+ * returned. e.g. ['uvx', 'ruff', 'check', '.'] -> 'ruff',
+ * ['python', '-m', 'pytest'] -> 'pytest', ['pnpm', 'exec', 'tsc'] -> 'tsc'.
+ *
+ * Conservative by design: only unwraps recognized runners and falls back to the
+ * first token otherwise.
+ */
+function unwrapBaseCommand(tokens: string[]): string {
+  let i = 0
+  while (i < tokens.length) {
+    const token = tokens[i]
+    if (token === undefined) {
+      break
+    }
+
+    // `python -m pytest`, `python3 -m pytest`, `py -m pytest`
+    if (
+      (token === 'python' || token === 'python3' || token === 'py') &&
+      tokens[i + 1] === '-m'
+    ) {
+      i += 2
+      continue
+    }
+
+    // `pnpm exec tsc`, `yarn exec eslint`, `bun x vitest`
+    if (
+      (token === 'pnpm' || token === 'yarn' || token === 'bun') &&
+      (tokens[i + 1] === 'exec' || tokens[i + 1] === 'x')
+    ) {
+      i += 2
+      continue
+    }
+
+    // `uvx ruff`, `npx eslint`, `bunx vitest`
+    if (WRAPPER_COMMANDS.has(token)) {
+      // Skip the wrapper, then skip any wrapper flags (e.g. `npx --yes eslint`,
+      // `uvx --from pkg ruff`) which start with `-`. A flag may take a value;
+      // we only skip the flag token itself and let the next loop iteration
+      // re-evaluate, which is good enough for exit-code interpretation.
+      i += 1
+      while (tokens[i]?.startsWith('-')) {
+        i += 1
+      }
+      continue
+    }
+
+    break
+  }
+
+  return tokens[i] || tokens[0] || ''
+}
+
+/**
+ * Extract just the command name (first word) from a single command string,
+ * unwrapping well-known runners (uvx/npx/bunx/python -m/pnpm exec) to the
+ * underlying tool name.
  */
 function extractBaseCommand(command: string): string {
-  return command.trim().split(/\s+/)[0] || ''
+  const tokens = command.trim().split(/\s+/)
+  return unwrapBaseCommand(tokens)
 }
 
 /**
