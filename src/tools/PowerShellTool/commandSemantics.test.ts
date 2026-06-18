@@ -67,6 +67,18 @@ describe('interpretCommandResult (PowerShell)', () => {
       expect(interpretCommandResult('npx eslint .', 1, 'no-undef', '').isError).toBe(false)
     })
 
+    test('uvx ruff check exit 1 = violations (not error)', () => {
+      expect(interpretCommandResult('uvx ruff check .', 1, 'F401', '').isError).toBe(false)
+    })
+
+    test('bunx vitest run exit 1 = failing tests reported (not error)', () => {
+      expect(interpretCommandResult('bunx vitest run', 1, '1 failed', '').isError).toBe(false)
+    })
+
+    test('npx --yes eslint skips the wrapper flag (exit 1 = not error)', () => {
+      expect(interpretCommandResult('npx --yes eslint .', 1, 'no-undef', '').isError).toBe(false)
+    })
+
     test('pnpm exec tsc exit 2 = type errors reported (not error)', () => {
       expect(interpretCommandResult('pnpm exec tsc --noEmit', 2, 'error TS2322', '').isError).toBe(false)
     })
