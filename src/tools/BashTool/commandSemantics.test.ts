@@ -160,9 +160,21 @@ describe('interpretCommandResult', () => {
       expect(result.isError).toBe(false)
     })
 
-    test('tsc exit 1 = type errors reported (not error)', () => {
-      const result = interpretCommandResult('tsc --noEmit', 1, 'error TS2322', '')
+    test('tsc exit 2 = type errors reported (not error)', () => {
+      // tsc inverts the linter shape: a clean run that finds type errors exits 2.
+      const result = interpretCommandResult('tsc --noEmit', 2, 'error TS2322', '')
       expect(result.isError).toBe(false)
+      expect(result.message).toContain('Type errors reported')
+    })
+
+    test('tsc exit 1 = invalid CLI option / config (genuine error)', () => {
+      const result = interpretCommandResult(
+        'tsc --bogus',
+        1,
+        '',
+        "error TS5023: Unknown compiler option '--bogus'.",
+      )
+      expect(result.isError).toBe(true)
     })
 
     test('pytest exit 1 = failing tests are reported output (not error)', () => {
@@ -225,8 +237,8 @@ describe('interpretCommandResult', () => {
       expect(result.isError).toBe(false)
     })
 
-    test('pnpm exec tsc exit 1 = type errors reported (not error)', () => {
-      const result = interpretCommandResult('pnpm exec tsc --noEmit', 1, 'error TS2322', '')
+    test('pnpm exec tsc exit 2 = type errors reported (not error)', () => {
+      const result = interpretCommandResult('pnpm exec tsc --noEmit', 2, 'error TS2322', '')
       expect(result.isError).toBe(false)
     })
 

@@ -30,15 +30,37 @@ const DEFAULT_SEMANTIC: CommandSemantic = (exitCode, _stdout, _stderr) => ({
  * REPORTED (not a tool crash), 2+ = genuine tool error (bad config, internal
  * crash, file not found, etc.).
  *
- * Tools like ruff, eslint, tsc, pytest, jest, mypy, flake8 and prettier exit 1
- * to signal "I ran fine and found problems" — the violations/failures are in
- * the output. Treating that as a tool error makes the model retry the identical
- * command instead of reading the report.
+ * Tools like ruff, eslint, pytest, jest, mypy, flake8 and prettier exit 1 to
+ * signal "I ran fine and found problems" — the violations/failures are in the
+ * output. Treating that as a tool error makes the model retry the identical
+ * command instead of reading the report. (tsc inverts this shape — it exits 2
+ * for type errors and 1 for bad usage — so it uses TSC_SEMANTIC below.)
  */
 const LINTER_TEST_SEMANTIC: CommandSemantic = (exitCode, _stdout, _stderr) => ({
   isError: exitCode >= 2,
   message:
-    exitCode === 1 ? 'Violations or test failures reported' : undefined,
+    exitCode === 1
+      ? 'Violations or test failures reported'
+      : exitCode >= 2
+        ? `Command failed with exit code ${exitCode}`
+        : undefined,
+})
+
+/**
+ * TypeScript compiler semantic. tsc does NOT follow the linter shape: a clean
+ * run that finds type errors exits 2 (diagnostics to report, not a tool
+ * failure), an invalid CLI option or bad config exits 1, and project-reference
+ * problems exit 3+. So exit 2 is reported output while every other non-zero exit
+ * is a genuine tool error — the inverse of LINTER_TEST_SEMANTIC's exit-1 case.
+ */
+const TSC_SEMANTIC: CommandSemantic = (exitCode, _stdout, _stderr) => ({
+  isError: exitCode !== 0 && exitCode !== 2,
+  message:
+    exitCode === 2
+      ? 'Type errors reported'
+      : exitCode !== 0
+        ? `Command failed with exit code ${exitCode}`
+        : undefined,
 })
 
 /**
@@ -104,7 +126,9 @@ const COMMAND_SEMANTICS: Map<string, CommandSemantic> = new Map([
   // tool crash), exit 2+ = genuine tool error. See LINTER_TEST_SEMANTIC.
   ['ruff', LINTER_TEST_SEMANTIC],
   ['eslint', LINTER_TEST_SEMANTIC],
-  ['tsc', LINTER_TEST_SEMANTIC],
+  // tsc inverts the linter shape (exit 2 = type errors reported, exit 1/3+ =
+  // genuine error), so it gets its own semantic.
+  ['tsc', TSC_SEMANTIC],
   ['pytest', LINTER_TEST_SEMANTIC],
   ['jest', LINTER_TEST_SEMANTIC],
   ['vitest', LINTER_TEST_SEMANTIC],
