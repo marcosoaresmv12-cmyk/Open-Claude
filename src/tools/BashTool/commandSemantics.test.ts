@@ -268,6 +268,54 @@ describe('interpretCommandResult', () => {
     })
   })
 
+  // --- path-invoked tools & additional issue-scoped linters (#1436) ---
+  describe('path-invoked commands and additional linters', () => {
+    test('./node_modules/.bin/eslint exit 1 = violations (not error)', () => {
+      const result = interpretCommandResult('./node_modules/.bin/eslint .', 1, 'error  no-undef', '')
+      expect(result.isError).toBe(false)
+    })
+
+    test('/usr/local/bin/ruff exit 1 = violations (not error)', () => {
+      const result = interpretCommandResult('/usr/local/bin/ruff check .', 1, 'F401', '')
+      expect(result.isError).toBe(false)
+    })
+
+    test('path-invoked tsc keeps its inverted semantic (exit 2 = type errors, not error)', () => {
+      const result = interpretCommandResult('./node_modules/.bin/tsc --noEmit', 2, 'error TS2322', '')
+      expect(result.isError).toBe(false)
+    })
+
+    test('biome check exit 1 = violations (not error)', () => {
+      const result = interpretCommandResult('biome check .', 1, 'lint/style', '')
+      expect(result.isError).toBe(false)
+    })
+
+    test('pyright exit 1 = type errors reported (not error)', () => {
+      const result = interpretCommandResult('pyright', 1, '1 error', '')
+      expect(result.isError).toBe(false)
+    })
+
+    test('black --check exit 1 = would reformat (not error)', () => {
+      const result = interpretCommandResult('black --check .', 1, 'would reformat', '')
+      expect(result.isError).toBe(false)
+    })
+
+    test('pipx run ruff check exit 1 = violations (not error)', () => {
+      const result = interpretCommandResult('pipx run ruff check .', 1, 'F401', '')
+      expect(result.isError).toBe(false)
+    })
+
+    test('pipx run black exit 1 = would reformat (not error)', () => {
+      const result = interpretCommandResult('pipx run black .', 1, 'would reformat', '')
+      expect(result.isError).toBe(false)
+    })
+
+    test('path-invoked non-linter still errors on exit 1 (basename unknown)', () => {
+      const result = interpretCommandResult('/usr/bin/python script.py', 1, '', 'Traceback')
+      expect(result.isError).toBe(true)
+    })
+  })
+
   // --- systemctl, apt, docker (real-world commands) ---
   describe('system/service commands', () => {
     test('systemctl failure = error', () => {

@@ -133,7 +133,10 @@ const COMMAND_SEMANTICS: Map<string, CommandSemantic> = new Map([
   ['jest', LINTER_TEST_SEMANTIC],
   ['vitest', LINTER_TEST_SEMANTIC],
   ['mypy', LINTER_TEST_SEMANTIC],
+  ['pyright', LINTER_TEST_SEMANTIC],
   ['flake8', LINTER_TEST_SEMANTIC],
+  ['black', LINTER_TEST_SEMANTIC],
+  ['biome', LINTER_TEST_SEMANTIC],
   ['prettier', LINTER_TEST_SEMANTIC],
 
   // wc, head, tail, cat, etc.: these typically only fail on real errors
@@ -172,10 +175,23 @@ function getCommandSemantic(command: string): CommandSemantic {
  * Conservative by design: only unwraps recognized runners and falls back to the
  * first token otherwise.
  */
+function normalizeToken(token: string): string {
+  // Strip surrounding quotes and any leading directory path so a path-invoked
+  // tool resolves to its basename: ./node_modules/.bin/eslint -> eslint,
+  // /usr/local/bin/ruff -> ruff, "some/dir/tsc" -> tsc. Without this, local
+  // project-bin linters are treated as unknown commands and their exit 1 is
+  // surfaced as a tool error.
+  const unquoted = token.replace(/^['"]|['"]$/g, '')
+  return unquoted.split('/').pop() || unquoted
+}
+
 function unwrapBaseCommand(tokens: string[]): string {
+  // Normalize every token up front so wrappers and the underlying tool are both
+  // matched whether invoked bare or by path (e.g. ./node_modules/.bin/eslint).
+  const normalized = tokens.map(normalizeToken)
   let i = 0
-  while (i < tokens.length) {
-    const token = tokens[i]
+  while (i < normalized.length) {
+    const token = normalized[i]
     if (token === undefined) {
       break
     }
@@ -183,7 +199,7 @@ function unwrapBaseCommand(tokens: string[]): string {
     // `python -m pytest`, `python3 -m pytest`, `py -m pytest`
     if (
       (token === 'python' || token === 'python3' || token === 'py') &&
-      tokens[i + 1] === '-m'
+      normalized[i + 1] === '-m'
     ) {
       i += 2
       continue
@@ -192,9 +208,18 @@ function unwrapBaseCommand(tokens: string[]): string {
     // `pnpm exec tsc`, `yarn exec eslint`, `bun x vitest`
     if (
       (token === 'pnpm' || token === 'yarn' || token === 'bun') &&
-      (tokens[i + 1] === 'exec' || tokens[i + 1] === 'x')
+      (normalized[i + 1] === 'exec' || normalized[i + 1] === 'x')
     ) {
       i += 2
+      continue
+    }
+
+    // `pipx run ruff check .`, `pipx run black .`
+    if (token === 'pipx' && normalized[i + 1] === 'run') {
+      i += 2
+      while (normalized[i]?.startsWith('-')) {
+        i += 1
+      }
       continue
     }
 
@@ -205,7 +230,7 @@ function unwrapBaseCommand(tokens: string[]): string {
       // we only skip the flag token itself and let the next loop iteration
       // re-evaluate, which is good enough for exit-code interpretation.
       i += 1
-      while (tokens[i]?.startsWith('-')) {
+      while (normalized[i]?.startsWith('-')) {
         i += 1
       }
       continue
@@ -214,7 +239,7 @@ function unwrapBaseCommand(tokens: string[]): string {
     break
   }
 
-  return tokens[i] || tokens[0] || ''
+  return normalized[i] || normalized[0] || ''
 }
 
 /**

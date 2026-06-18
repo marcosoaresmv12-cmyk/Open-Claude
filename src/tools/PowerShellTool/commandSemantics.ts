@@ -148,7 +148,10 @@ const COMMAND_SEMANTICS: Map<string, CommandSemantic> = new Map([
   ['jest', LINTER_TEST_SEMANTIC],
   ['vitest', LINTER_TEST_SEMANTIC],
   ['mypy', LINTER_TEST_SEMANTIC],
+  ['pyright', LINTER_TEST_SEMANTIC],
   ['flake8', LINTER_TEST_SEMANTIC],
+  ['black', LINTER_TEST_SEMANTIC],
+  ['biome', LINTER_TEST_SEMANTIC],
   ['prettier', LINTER_TEST_SEMANTIC],
 ])
 
@@ -194,6 +197,15 @@ function unwrapBaseCommand(tokens: string[]): string {
       (normalized[i + 1] === 'exec' || normalized[i + 1] === 'x')
     ) {
       i += 2
+      continue
+    }
+
+    // `pipx run ruff check .`, `pipx run black .`
+    if (token === 'pipx' && normalized[i + 1] === 'run') {
+      i += 2
+      while (normalized[i]?.startsWith('-')) {
+        i += 1
+      }
       continue
     }
 
