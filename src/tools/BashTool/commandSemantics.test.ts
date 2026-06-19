@@ -314,6 +314,36 @@ describe('interpretCommandResult', () => {
       const result = interpretCommandResult('/usr/bin/python script.py', 1, '', 'Traceback')
       expect(result.isError).toBe(true)
     })
+
+    test('pylint exit 4 (warning bit) = reported diagnostics (not error)', () => {
+      const result = interpretCommandResult('pylint app.py', 4, 'W0613 unused', '')
+      expect(result.isError).toBe(false)
+    })
+
+    test('pylint exit 16 (convention bit) = reported diagnostics (not error)', () => {
+      const result = interpretCommandResult('pylint app.py', 16, 'C0114 missing docstring', '')
+      expect(result.isError).toBe(false)
+    })
+
+    test('pylint exit 30 (combined diagnostic bits) = reported (not error)', () => {
+      const result = interpretCommandResult('pylint app.py', 30, 'E/W/R/C', '')
+      expect(result.isError).toBe(false)
+    })
+
+    test('pylint exit 32 (usage-error bit) = genuine tool error', () => {
+      const result = interpretCommandResult('pylint --bogus', 32, '', 'usage error')
+      expect(result.isError).toBe(true)
+    })
+
+    test('npx -p typescript tsc skips the value-taking flag (exit 2 = type errors, not error)', () => {
+      const result = interpretCommandResult('npx -p typescript tsc --noEmit', 2, 'error TS2322', '')
+      expect(result.isError).toBe(false)
+    })
+
+    test('uvx --from pkg ruff skips the value-taking flag (exit 1 = violations, not error)', () => {
+      const result = interpretCommandResult('uvx --from pkg ruff check .', 1, 'F401', '')
+      expect(result.isError).toBe(false)
+    })
   })
 
   // --- systemctl, apt, docker (real-world commands) ---

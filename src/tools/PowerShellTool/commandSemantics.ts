@@ -81,11 +81,41 @@ const TSC_SEMANTIC: CommandSemantic = (exitCode, _stdout, _stderr) => ({
 })
 
 /**
+ * pylint semantic. pylint encodes its result as a BITFIELD: bit 0 (1) fatal,
+ * bit 1 (2) error, bit 2 (4) warning, bit 3 (8) refactor, bit 4 (16) convention
+ * — all reported diagnostics — and bit 5 (32) usage error (bad invocation). Only
+ * the usage-error bit is a genuine tool failure; any diagnostic bits are output.
+ */
+const PYLINT_SEMANTIC: CommandSemantic = (exitCode, _stdout, _stderr) => ({
+  isError: (exitCode & 32) !== 0,
+  message:
+    (exitCode & 32) !== 0
+      ? `Command failed with exit code ${exitCode}`
+      : exitCode !== 0
+        ? 'Lint diagnostics reported'
+        : undefined,
+})
+
+/**
  * Wrapper/runner commands that delegate to an underlying tool whose exit code
  * we actually care about. e.g. `uvx ruff check .` exits with ruff's code.
  * Lowercase, without .exe (extractBaseCommand normalizes before lookup).
  */
 const WRAPPER_COMMANDS: Set<string> = new Set(['uvx', 'npx', 'bunx'])
+
+/**
+ * Wrapper flags that consume the FOLLOWING token as their value (e.g.
+ * `npx -p typescript tsc`, `uvx --from pkg ruff`), skipped together with their
+ * value so the value is not mistaken for the underlying tool. (`=`-joined flags
+ * like `--package=x` are a single token and handled by the generic flag check.)
+ */
+const WRAPPER_VALUE_FLAGS: Set<string> = new Set([
+  '-p',
+  '--package',
+  '--from',
+  '--with',
+  '--spec',
+])
 
 /**
  * Command-specific semantics for external executables.
@@ -149,6 +179,8 @@ const COMMAND_SEMANTICS: Map<string, CommandSemantic> = new Map([
   ['vitest', LINTER_TEST_SEMANTIC],
   ['mypy', LINTER_TEST_SEMANTIC],
   ['pyright', LINTER_TEST_SEMANTIC],
+  // pylint uses a bitfield exit code (diagnostics vs usage error).
+  ['pylint', PYLINT_SEMANTIC],
   ['flake8', LINTER_TEST_SEMANTIC],
   ['black', LINTER_TEST_SEMANTIC],
   ['biome', LINTER_TEST_SEMANTIC],
@@ -204,7 +236,7 @@ function unwrapBaseCommand(tokens: string[]): string {
     if (token === 'pipx' && normalized[i + 1] === 'run') {
       i += 2
       while (normalized[i]?.startsWith('-')) {
-        i += 1
+        i += WRAPPER_VALUE_FLAGS.has(normalized[i] as string) ? 2 : 1
       }
       continue
     }
@@ -213,7 +245,7 @@ function unwrapBaseCommand(tokens: string[]): string {
     if (WRAPPER_COMMANDS.has(token)) {
       i += 1
       while (normalized[i]?.startsWith('-')) {
-        i += 1
+        i += WRAPPER_VALUE_FLAGS.has(normalized[i] as string) ? 2 : 1
       }
       continue
     }
@@ -241,12 +273,15 @@ function extractBaseCommand(segment: string): string {
  * Extract the primary command from a PowerShell command line.
  * Takes the LAST pipeline segment since that determines the exit code.
  *
- * Heuristic split on `;` and `|` — may get it wrong for quoted strings or
- * complex constructs. Do NOT depend on this for security; it's only used
- * for exit-code interpretation (false negatives just fall back to default).
+ * Heuristic split on `;`, `|`, and the PowerShell 7 pipeline-chain operators
+ * `&&` / `||` (so `Set-Location src && ruff check .` resolves to ruff, not the
+ * cd) — may get it wrong for quoted strings or complex constructs. Do NOT depend
+ * on this for security; it's only used for exit-code interpretation (false
+ * negatives just fall back to default). `&&`/`||` are matched before a bare `|`
+ * so `||` is not split as two empty pipes.
  */
 function heuristicallyExtractBaseCommand(command: string): string {
-  const segments = command.split(/[;|]/).filter(s => s.trim())
+  const segments = command.split(/&&|\|\||[;|]/).filter(s => s.trim())
   const last = segments[segments.length - 1] || command
   return extractBaseCommand(last)
 }

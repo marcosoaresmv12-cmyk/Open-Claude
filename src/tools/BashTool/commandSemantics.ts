@@ -64,6 +64,23 @@ const TSC_SEMANTIC: CommandSemantic = (exitCode, _stdout, _stderr) => ({
 })
 
 /**
+ * pylint semantic. pylint encodes its result as a BITFIELD, not a plain code:
+ * bit 0 (1) fatal, bit 1 (2) error, bit 2 (4) warning, bit 3 (8) refactor,
+ * bit 4 (16) convention — all "I ran and found diagnostics" — and bit 5 (32)
+ * usage error (bad invocation). So only the usage-error bit is a genuine tool
+ * failure; any combination of the diagnostic bits is reported lint output.
+ */
+const PYLINT_SEMANTIC: CommandSemantic = (exitCode, _stdout, _stderr) => ({
+  isError: (exitCode & 32) !== 0,
+  message:
+    (exitCode & 32) !== 0
+      ? `Command failed with exit code ${exitCode}`
+      : exitCode !== 0
+        ? 'Lint diagnostics reported'
+        : undefined,
+})
+
+/**
  * Command-specific semantics
  */
 const COMMAND_SEMANTICS: Map<string, CommandSemantic> = new Map([
@@ -134,6 +151,9 @@ const COMMAND_SEMANTICS: Map<string, CommandSemantic> = new Map([
   ['vitest', LINTER_TEST_SEMANTIC],
   ['mypy', LINTER_TEST_SEMANTIC],
   ['pyright', LINTER_TEST_SEMANTIC],
+  // pylint uses a bitfield exit code (diagnostics vs usage error), not the
+  // plain linter shape, so it gets its own semantic.
+  ['pylint', PYLINT_SEMANTIC],
   ['flake8', LINTER_TEST_SEMANTIC],
   ['black', LINTER_TEST_SEMANTIC],
   ['biome', LINTER_TEST_SEMANTIC],
@@ -155,6 +175,21 @@ const WRAPPER_COMMANDS: Set<string> = new Set([
   'uvx',
   'npx',
   'bunx',
+])
+
+/**
+ * Wrapper flags that consume the FOLLOWING token as their value (e.g.
+ * `npx -p typescript tsc`, `uvx --from pkg ruff`, `pipx run --spec pkg tool`).
+ * These must be skipped together with their value so the value is not mistaken
+ * for the underlying tool. (Flags joined with `=`, like `--package=x`, are a
+ * single token and are skipped by the generic flag check.)
+ */
+const WRAPPER_VALUE_FLAGS: Set<string> = new Set([
+  '-p',
+  '--package',
+  '--from',
+  '--with',
+  '--spec',
 ])
 
 /**
@@ -218,7 +253,7 @@ function unwrapBaseCommand(tokens: string[]): string {
     if (token === 'pipx' && normalized[i + 1] === 'run') {
       i += 2
       while (normalized[i]?.startsWith('-')) {
-        i += 1
+        i += WRAPPER_VALUE_FLAGS.has(normalized[i] as string) ? 2 : 1
       }
       continue
     }
@@ -231,7 +266,7 @@ function unwrapBaseCommand(tokens: string[]): string {
       // re-evaluate, which is good enough for exit-code interpretation.
       i += 1
       while (normalized[i]?.startsWith('-')) {
-        i += 1
+        i += WRAPPER_VALUE_FLAGS.has(normalized[i] as string) ? 2 : 1
       }
       continue
     }

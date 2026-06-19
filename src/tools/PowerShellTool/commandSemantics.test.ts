@@ -113,4 +113,32 @@ describe('interpretCommandResult (PowerShell)', () => {
       expect(interpretCommandResult('Get-Content x | findstr foo', 1, '', '').isError).toBe(false)
     })
   })
+
+  describe('pylint bitfield, value-taking wrapper flags, && / || chains', () => {
+    test('pylint exit 16 (convention bit) = reported diagnostics (not error)', () => {
+      expect(interpretCommandResult('pylint app.py', 16, 'C0114', '').isError).toBe(false)
+    })
+
+    test('pylint exit 32 (usage-error bit) = genuine tool error', () => {
+      expect(interpretCommandResult('pylint --bogus', 32, '', 'usage error').isError).toBe(true)
+    })
+
+    test('npx -p typescript tsc skips the value-taking flag (exit 2 = not error)', () => {
+      expect(
+        interpretCommandResult('npx -p typescript tsc --noEmit', 2, 'error TS2322', '').isError,
+      ).toBe(false)
+    })
+
+    test('Set-Location src && ruff check unwraps the last command (exit 1 = not error)', () => {
+      expect(
+        interpretCommandResult('Set-Location src && ruff check .', 1, 'F401', '').isError,
+      ).toBe(false)
+    })
+
+    test('cd missing || ruff check unwraps the last command (exit 1 = not error)', () => {
+      expect(
+        interpretCommandResult('cd missing || ruff check .', 1, 'F401', '').isError,
+      ).toBe(false)
+    })
+  })
 })
