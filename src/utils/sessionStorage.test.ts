@@ -14,6 +14,7 @@ import {
   adoptResumedSessionFile,
   buildConversationChain,
   loadTranscriptFile,
+  loadTranscriptFromFile,
   recordGoalState,
   flushSessionStorage,
   resetProjectForTesting,
@@ -583,4 +584,15 @@ test('recordGoalState writes goal metadata durably before resolving', async () =
     expect(text).toContain('"type":"goal-state"')
     expect(text).toContain('durable goal')
   })
+})
+
+test('convertToLogOption throws for empty transcript', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'openclaude-session-storage-'))
+  tempDirs.push(dir)
+  const filePath = join(dir, 'session.json')
+  await writeFile(filePath, '[]')
+
+  await expect(loadTranscriptFromFile(filePath)).rejects.toThrow(
+    'convertToLogOption: cannot convert empty transcript',
+  )
 })
