@@ -196,8 +196,10 @@ function normalizeToken(token: string): string {
   const unquoted = token.replace(/^["']|["']$/g, '')
   // Strip path: C:\bin\grep.exe → grep.exe, .\rg.exe → rg.exe
   const basename = unquoted.split(/[\\/]/).pop() || unquoted
-  // Strip .exe suffix (Windows is case-insensitive)
-  return basename.toLowerCase().replace(/\.exe$/, '')
+  // Strip the common Windows executable/shim suffixes (case-insensitive). npm,
+  // pnpm, and yarn install CLIs as `.cmd`/`.ps1` shims, so `eslint.cmd` and
+  // `npx.cmd` must resolve to `eslint`/`npx`, not be treated as unknown commands.
+  return basename.toLowerCase().replace(/\.(exe|cmd|bat|ps1)$/, '')
 }
 
 /**
@@ -273,15 +275,16 @@ function extractBaseCommand(segment: string): string {
  * Extract the primary command from a PowerShell command line.
  * Takes the LAST pipeline segment since that determines the exit code.
  *
- * Heuristic split on `;`, `|`, and the PowerShell 7 pipeline-chain operators
- * `&&` / `||` (so `Set-Location src && ruff check .` resolves to ruff, not the
- * cd) — may get it wrong for quoted strings or complex constructs. Do NOT depend
- * on this for security; it's only used for exit-code interpretation (false
- * negatives just fall back to default). `&&`/`||` are matched before a bare `|`
- * so `||` is not split as two empty pipes.
+ * Heuristic split on `;`, `|`, newlines (PowerShell treats a newline as a
+ * statement separator), and the PowerShell 7 pipeline-chain operators `&&` /
+ * `||` (so `Set-Location src && ruff check .` — or the same across two lines —
+ * resolves to ruff, not the cd). May get it wrong for quoted strings or complex
+ * constructs. Do NOT depend on this for security; it's only used for exit-code
+ * interpretation (false negatives just fall back to default). `&&`/`||` are
+ * matched before a bare `|` so `||` is not split as two empty pipes.
  */
 function heuristicallyExtractBaseCommand(command: string): string {
-  const segments = command.split(/&&|\|\||[;|]/).filter(s => s.trim())
+  const segments = command.split(/&&|\|\||[;|\r\n]/).filter(s => s.trim())
   const last = segments[segments.length - 1] || command
   return extractBaseCommand(last)
 }

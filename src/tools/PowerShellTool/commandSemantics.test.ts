@@ -141,4 +141,25 @@ describe('interpretCommandResult (PowerShell)', () => {
       ).toBe(false)
     })
   })
+
+  describe('Windows .cmd/.ps1 shims and newline-separated statements', () => {
+    test('eslint.cmd shim resolves to eslint (exit 1 = violations, not error)', () => {
+      expect(interpretCommandResult('eslint.cmd .', 1, 'no-undef', '').isError).toBe(false)
+    })
+
+    test('npx.cmd shim resolves the wrapper (npx.cmd eslint exit 1 = not error)', () => {
+      expect(interpretCommandResult('npx.cmd eslint .', 1, 'no-undef', '').isError).toBe(false)
+    })
+
+    test('ruff.ps1 shim resolves to ruff (exit 1 = violations, not error)', () => {
+      expect(interpretCommandResult('ruff.ps1 check .', 1, 'F401', '').isError).toBe(false)
+    })
+
+    test('newline-separated statements unwrap the last command (exit 1 = not error)', () => {
+      // PowerShell treats a newline as a statement separator.
+      expect(
+        interpretCommandResult('Set-Location src\nruff check .', 1, 'F401', '').isError,
+      ).toBe(false)
+    })
+  })
 })
