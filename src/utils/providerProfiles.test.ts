@@ -64,6 +64,7 @@ const RESTORED_KEYS = [
   'VENICE_API_KEY',
   'MIMO_API_KEY',
   'ATLAS_CLOUD_API_KEY',
+  'LLMTR_API_KEY',
   'HICAP_API_KEY',
   'CLAUDE_CODE_OPENAI_CONTEXT_WINDOWS',
 ] as const
@@ -241,6 +242,17 @@ function buildAtlasCloudProfile(overrides: Partial<ProviderProfile> = {}): Provi
     baseUrl: 'https://api.atlascloud.ai/v1',
     model: 'deepseek-ai/deepseek-v4-pro',
     apiKey: 'atlas-test-key',
+    ...overrides,
+  })
+}
+
+function buildLlmtrProfile(overrides: Partial<ProviderProfile> = {}): ProviderProfile {
+  return buildProfile({
+    provider: 'llmtr',
+    name: 'LLMTR',
+    baseUrl: 'https://llmtr.com/v1',
+    model: 'llmtr/gemma-4',
+    apiKey: 'llmtr-test-key',
     ...overrides,
   })
 }
@@ -735,6 +747,40 @@ describe('applyProviderProfileToProcessEnv', () => {
     expect(process.env.OPENAI_API_KEY).toBe('atlas-test-key')
     expect(process.env.ATLAS_CLOUD_API_KEY).toBe('atlas-test-key')
     expect(getFreshAPIProvider()).toBe('openai')
+  })
+
+  test('llmtr profile applies OpenAI-compatible env with LLMTR_API_KEY mirror', async () => {
+    const { applyProviderProfileToProcessEnv } =
+      await importFreshProviderProfileModules()
+
+    applyProviderProfileToProcessEnv(buildLlmtrProfile())
+
+    expect(String(process.env.CLAUDE_CODE_USE_OPENAI)).toBe('1')
+    expect(process.env.OPENAI_BASE_URL).toBe('https://llmtr.com/v1')
+    expect(process.env.OPENAI_MODEL).toBe('llmtr/gemma-4')
+    expect(process.env.OPENAI_API_KEY).toBe('llmtr-test-key')
+    // dedicatedCredentialsOnly route: the key must be mirrored into
+    // LLMTR_API_KEY or validation reports "LLMTR auth is required".
+    expect(process.env.LLMTR_API_KEY).toBe('llmtr-test-key')
+  })
+
+  test('generic openai profile on an llmtr.com lookalike host does NOT mirror LLMTR_API_KEY', async () => {
+    const { applyProviderProfileToProcessEnv } =
+      await importFreshProviderProfileModules()
+
+    applyProviderProfileToProcessEnv(
+      buildProfile({
+        provider: 'openai',
+        baseUrl: 'https://not-llmtr.com/v1',
+        model: 'some-model',
+        apiKey: 'not-llmtr-key',
+      }),
+    )
+
+    expect(process.env.OPENAI_BASE_URL).toBe('https://not-llmtr.com/v1')
+    expect(process.env.OPENAI_API_KEY).toBe('not-llmtr-key')
+    // Hostname parsing must not treat a lookalike host as LLMTR.
+    expect(process.env.LLMTR_API_KEY).toBeUndefined()
   })
 
   test('xiaomi mimo profile normalizes stale docs endpoint to resolving API host', async () => {
@@ -1394,6 +1440,26 @@ describe('applyActiveProviderProfileFromConfig', () => {
     expect(String(process.env.FIREWORKS_API_KEY)).toBe('fireworks-test-key')
   })
 
+  test('re-applies LLMTR active profile when LLMTR_API_KEY is missing (env drift)', async () => {
+    const { applyActiveProviderProfileFromConfig, applyProviderProfileToProcessEnv } =
+      await importFreshProviderProfileModules()
+    const llmtrProfile = buildLlmtrProfile({ id: 'saved_llmtr' })
+    applyProviderProfileToProcessEnv(llmtrProfile)
+
+    // Simulate relaunch where the shell exported OPENAI vars but not LLMTR_API_KEY.
+    // LLMTR is dedicatedCredentialsOnly, so the alignment check must notice the
+    // missing dedicated key and re-apply the profile to restore it.
+    delete process.env.LLMTR_API_KEY
+
+    const applied = applyActiveProviderProfileFromConfig({
+      providerProfiles: [llmtrProfile],
+      activeProviderProfileId: 'saved_llmtr',
+    } as any)
+
+    expect(applied?.id).toBe('saved_llmtr')
+    expect(String(process.env.LLMTR_API_KEY)).toBe('llmtr-test-key')
+  })
+
   test('does not re-apply xai active profile when XAI_API_KEY is aligned', async () => {
     const { applyActiveProviderProfileFromConfig, applyProviderProfileToProcessEnv } =
       await importFreshProviderProfileModules()
@@ -1799,6 +1865,48 @@ describe('setActiveProviderProfile', () => {
       const removed = clearPersistedXaiOAuthProfile({ configDir })
       expect(removed).toBe(profilePath)
       expect(existsSync(profilePath)).toBe(false)
+    } finally {
+      process.chdir(originalCwd)
+      rmSync(tempDir, { recursive: true, force: true })
+      rmSync(configDir, { recursive: true, force: true })
+    }
+  })
+
+  // A generic provider='openai' profile pointed at llmtr.com must persist
+  // LLMTR_API_KEY into the startup file. LLMTR is dedicatedCredentialsOnly,
+  // so a startup file carrying only OPENAI_API_KEY relaunches unauthenticated.
+  test('persists LLMTR_API_KEY for a generic openai profile pointed at llmtr.com', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'openclaude-provider-'))
+    const configDir = mkdtempSync(join(tmpdir(), 'openclaude-provider-config-'))
+    process.chdir(tempDir)
+    process.env.CLAUDE_CONFIG_DIR = configDir
+
+    try {
+      const { setActiveProviderProfile } =
+        await importFreshProviderProfileModules()
+
+      const llmtrViaOpenai = buildProfile({
+        id: 'llmtr_openai_prof',
+        name: 'LLMTR via OpenAI',
+        provider: 'openai',
+        baseUrl: 'https://llmtr.com/v1',
+        model: 'llmtr/gemma-4',
+        apiKey: 'llmtr-generic-key',
+      })
+
+      saveMockGlobalConfig(current => ({
+        ...current,
+        providerProfiles: [llmtrViaOpenai],
+      }))
+
+      const result = setActiveProviderProfile('llmtr_openai_prof', { configDir })
+      const profilePath = join(configDir, '.openclaude-profile.json')
+      const persisted = JSON.parse(readFileSync(profilePath, 'utf8'))
+
+      expect(result?.id).toBe('llmtr_openai_prof')
+      expect(persisted.env.OPENAI_BASE_URL).toBe('https://llmtr.com/v1')
+      expect(persisted.env.OPENAI_API_KEY).toBe('llmtr-generic-key')
+      expect(persisted.env.LLMTR_API_KEY).toBe('llmtr-generic-key')
     } finally {
       process.chdir(originalCwd)
       rmSync(tempDir, { recursive: true, force: true })

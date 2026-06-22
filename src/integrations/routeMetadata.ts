@@ -334,6 +334,26 @@ export function isFireworksBaseUrl(value: string | undefined): boolean {
   }
 }
 
+/**
+ * Checks whether the given URL value targets the LLMTR gateway by matching the
+ * hostname against `llmtr.com`. Exact-host matching mirrors the descriptor's
+ * `matchBaseUrlHosts: ['llmtr.com']` so the profile-mirror paths agree with
+ * route resolution/validation, and avoids lookalike hosts such as
+ * `not-llmtr.com` that a substring check would accept.
+ */
+export function isLlmtrBaseUrl(value: string | undefined): boolean {
+  const trimmed = value?.trim()
+  if (!trimmed) {
+    return false
+  }
+
+  try {
+    return new URL(trimmed).hostname.toLowerCase() === 'llmtr.com'
+  } catch {
+    return false
+  }
+}
+
 export function getNearaiBaseUrlOverride(
   processEnv: NodeJS.ProcessEnv = process.env,
 ): string | undefined {
