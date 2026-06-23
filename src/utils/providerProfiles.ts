@@ -46,6 +46,7 @@ import {
   type ProviderPreset,
 } from '../integrations/index.js'
 import {
+  isCloudflareBaseUrl,
   isFireworksBaseUrl,
   isNearaiBaseUrl,
   isXaiBaseUrl,
@@ -704,8 +705,7 @@ function isProcessEnvAlignedWithProfile(
       ? !includeApiKey ||
         sameOptionalEnvValue(processEnv.FIREWORKS_API_KEY, profile.apiKey)
       : true) &&
-    (profile.baseUrl?.toLowerCase().includes('api.cloudflare.com') ||
-      profile.baseUrl?.toLowerCase().includes('gateway.ai.cloudflare.com')
+    (isCloudflareBaseUrl(profile.baseUrl)
       ? !includeApiKey ||
         sameOptionalEnvValue(processEnv.CLOUDFLARE_API_TOKEN, profile.apiKey)
       : true)
@@ -864,7 +864,7 @@ export function applyProviderProfileToProcessEnv(
       if (route.routeId === 'fireworks' || isFireworksBaseUrl(profile.baseUrl)) {
         openAIProfileEnv.FIREWORKS_API_KEY = profile.apiKey
       }
-      if (route.routeId === 'cloudflare' || profile.baseUrl.toLowerCase().includes('api.cloudflare.com') || profile.baseUrl.toLowerCase().includes('gateway.ai.cloudflare.com')) {
+      if (route.routeId === 'cloudflare' || isCloudflareBaseUrl(profile.baseUrl)) {
         openAIProfileEnv.CLOUDFLARE_API_TOKEN = profile.apiKey
       }
     }
@@ -1178,10 +1178,7 @@ function buildOpenAICompatibleStartupEnv(
     if (isFireworksBaseUrl(activeProfile.baseUrl)) {
       env.FIREWORKS_API_KEY = activeProfile.apiKey
     }
-    if (
-      activeProfile.baseUrl?.toLowerCase().includes('api.cloudflare.com') ||
-      activeProfile.baseUrl?.toLowerCase().includes('gateway.ai.cloudflare.com')
-    ) {
+    if (isCloudflareBaseUrl(activeProfile.baseUrl)) {
       env.CLOUDFLARE_API_TOKEN = activeProfile.apiKey
     }
   } else {
