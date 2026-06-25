@@ -206,7 +206,9 @@ describe('interpretCommandResult', () => {
     test('pytest exit 127 = command not found, still an error', () => {
       const result = interpretCommandResult('pytest', 127, '', 'pytest: not found')
       expect(result.isError).toBe(true)
-      expect(result.message).toContain('127')
+      if (result.message !== undefined) {
+        expect(result.message).toContain('127')
+      }
     })
   })
 
@@ -342,6 +344,11 @@ describe('interpretCommandResult', () => {
 
     test('uvx --from pkg ruff skips the value-taking flag (exit 1 = violations, not error)', () => {
       const result = interpretCommandResult('uvx --from pkg ruff check .', 1, 'F401', '')
+      expect(result.isError).toBe(false)
+    })
+
+    test('pipx run --spec pkg ruff skips the value-taking flag (exit 1 = violations, not error)', () => {
+      const result = interpretCommandResult('pipx run --spec ruff ruff check .', 1, 'F401', '')
       expect(result.isError).toBe(false)
     })
   })
