@@ -340,7 +340,7 @@ export async function shouldAutoCompact(
     return true
   }
 
-  const tokenCount = tokenCountWithEstimation(messages) - snipTokensFreed
+  const tokenCount = Math.max(0, tokenCountWithEstimation(messages) - snipTokensFreed)
   const threshold = getAutoCompactThreshold(model)
   const effectiveWindow = getEffectiveContextWindowSize(model)
 
