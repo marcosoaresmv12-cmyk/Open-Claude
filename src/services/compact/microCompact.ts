@@ -12,6 +12,8 @@ import {
   logEvent,
 } from '../analytics/index.js'
 import { notifyCacheDeletion } from '../api/promptCacheBreakDetection.js'
+import { getContextWindowForModel } from '../../utils/context.js'
+import { getSdkBetas } from '../../bootstrap/state.js'
 import { roughTokenCountEstimation } from '../tokenEstimation.js'
 import {
   clearCompactWarningSuppression,
@@ -168,6 +170,11 @@ export function estimateMessageTokens(messages: Message[]): number {
       continue
     }
 
+    if (typeof message.message?.content === 'string') {
+      totalTokens += roughTokenCountEstimation(message.message.content)
+      continue
+    }
+
     if (!Array.isArray(message.message.content)) {
       continue
     }
@@ -281,6 +288,14 @@ export async function microcompactMessages(
       isMainThreadSource(querySource)
     ) {
       return await cachedMicrocompactPath(messages, querySource)
+    }
+  }
+
+  // Semantic compression check for tight contexts
+  if (feature('SEMANTIC_COMPRESSION')) {
+    const semanticResult = await maybeSemanticCompression(messages)
+    if (semanticResult) {
+      return semanticResult
     }
   }
 
@@ -544,4 +559,49 @@ export function maybeTimeBasedMicrocompact(
   }
 
   return { messages: result }
+}
+
+/**
+ * Semantic compression check for tight contexts.
+ */
+async function maybeSemanticCompression(messages: Message[]): Promise<MicrocompactResult | null> {
+  const totalTokens = estimateMessageTokens(messages)
+
+  const model = getMainLoopModel()
+  const contextWindow = getContextWindowForModel(model, getSdkBetas())
+  const threshold = contextWindow * 0.85
+
+  if (totalTokens > threshold) {
+    const { semanticCompress } = await import('../../utils/semanticCompression.js')
+    const compressedMessages: Message[] = []
+
+    for (const msg of messages) {
+      if (msg.type === 'user' && typeof msg.message?.content === 'string') {
+        const content = msg.message.content
+        const contentTokens = roughTokenCountEstimation(content)
+
+        if (contentTokens > 500) {
+          const result = semanticCompress(content, { targetRatio: 0.7, preserveMeaning: true })
+
+          compressedMessages.push({
+            ...msg,
+            message: {
+              ...msg.message,
+              content: result.compressed,
+            },
+          })
+          continue
+        }
+      }
+      compressedMessages.push(msg)
+    }
+
+    const compressedTokens = estimateMessageTokens(compressedMessages)
+
+    if (compressedTokens < totalTokens * 0.9) {
+      return { messages: compressedMessages }
+    }
+  }
+
+  return null
 }
