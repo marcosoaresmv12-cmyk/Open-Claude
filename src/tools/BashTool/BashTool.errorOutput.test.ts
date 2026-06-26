@@ -1,5 +1,10 @@
 import { describe, expect, test } from 'bun:test'
-import { BashTool } from './BashTool.js'
+import { existsSync, readFileSync, rmSync } from 'fs'
+import {
+  BashTool,
+  appendPersistedOutputHint,
+  MAX_PERSISTED_SHELL_OUTPUT_SIZE,
+} from './BashTool.js'
 import { getEmptyToolPermissionContext } from '../../Tool.js'
 import { ShellError } from '../../utils/errors.js'
 import { formatError } from '../../utils/toolErrors.js'
@@ -65,5 +70,67 @@ describe('BashTool error output (#1231)', () => {
     const err = await expectShellError('exit 1')
     expect(err.code).toBe(1)
     expect(formatError(err)).toBe('Exit code 1')
+  })
+
+  // Regression for #1359 — when the captured output rolls to a file because
+  // it exceeds getMaxOutputLength (default 30k bytes) AND the command exits
+  // non-zero, the model used to see only the truncated first chunk on
+  // result.stdout with no signal that the rest existed. The error path now
+  // persists the roll file into the tool-results dir and appends a marker
+  // pointing at it, so the model can FileRead the full output.
+  test('large-output non-zero exit persists output and embeds path in error', async () => {
+    // Generate ~50k bytes (well above BASH_MAX_OUTPUT_DEFAULT=30000) then
+    // exit non-zero. The shell's rolling-file path engages once the in-memory
+    // accumulator exceeds the cap.
+    let persistedPath: string | undefined
+    try {
+      const err = await expectShellError(
+        `for i in $(seq 1 700); do printf 'line %04d %s\\n' "$i" "padding-to-make-this-line-fat-enough-to-cross-the-limit"; done; exit 1`,
+      )
+      expect(err.code).toBe(1)
+      const formatted = formatError(err)
+      expect(formatted).toContain('Exit code 1')
+      // The marker tells the model the full output is on disk along with the
+      // byte count. We don't pin the exact path (it's a temp dir) but we do
+      // require the canonical phrasing so the model's prompt template can
+      // anchor on it.
+      const match = formatted.match(
+        /full output \(\d+ bytes\) saved to (.+); read with the Read tool/,
+      )
+      expect(match).not.toBeNull()
+      persistedPath = match?.[1]
+      expect(persistedPath).toBeDefined()
+
+      // The saved file must actually be readable and contain the late output
+      // that #1359 needs the model to recover — i.e. the tail line, which the
+      // truncated in-memory chunk dropped.
+      expect(existsSync(persistedPath!)).toBe(true)
+      const saved = readFileSync(persistedPath!, 'utf8')
+      expect(saved).toContain('line 0700')
+    } finally {
+      // Don't leave tool-results artifacts under the real project storage.
+      if (persistedPath && existsSync(persistedPath)) {
+        rmSync(persistedPath, { force: true })
+      }
+    }
+  })
+
+  // Follow-up to #1359 — persistShellOutputFile caps the saved roll file at
+  // MAX_PERSISTED_SHELL_OUTPUT_SIZE. When that cap engages the error marker
+  // must NOT claim the full output is on disk, or the model trusts a truncated
+  // file and can miss a failure that appears past the cap.
+  test('hint reports a cap instead of "full output" when the roll file was truncated', () => {
+    const original = MAX_PERSISTED_SHELL_OUTPUT_SIZE + 4096
+    const hint = appendPersistedOutputHint('preview', '/tmp/out', original, true)
+    expect(hint).not.toContain('full output')
+    expect(hint).toContain('capped')
+    expect(hint).toContain(`first ${MAX_PERSISTED_SHELL_OUTPUT_SIZE} bytes`)
+    expect(hint).toContain(`${original}-byte`)
+    expect(hint).toContain('/tmp/out')
+  })
+
+  test('hint keeps "full output" wording when the roll file fit under the cap', () => {
+    const hint = appendPersistedOutputHint('preview', '/tmp/out', 1234, false)
+    expect(hint).toMatch(/full output \(1234 bytes\) saved to \/tmp\/out; read with the Read tool/)
   })
 })
