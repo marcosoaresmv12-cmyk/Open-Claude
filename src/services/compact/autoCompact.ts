@@ -1,6 +1,5 @@
 import { feature } from 'bun:bundle'
-import { markPostCompaction } from 'src/bootstrap/state.js'
-import { getSdkBetas } from '../../bootstrap/state.js'
+import { getSdkBetas, getSessionId, markPostCompaction } from '../../bootstrap/state.js'
 import type { QuerySource } from '../../constants/querySource.js'
 import type { ToolUseContext } from '../../Tool.js'
 import type { Message } from '../../types/message.js'
@@ -24,7 +23,14 @@ import {
   ERROR_MESSAGE_USER_ABORT,
   type RecompactionInfo,
 } from './compact.js'
-import { runPostCompactCleanup } from './postCompactCleanup.js'
+import {
+  clearBreakerTrippedState,
+  recordBreakerTripped,
+} from './compactWarningState.js'
+import {
+  isMainThreadCompact,
+  runPostCompactCleanup,
+} from './postCompactCleanup.js'
 import { trySessionMemoryCompaction } from './sessionMemoryCompact.js'
 
 // Reserve this many tokens for output during compaction
@@ -69,9 +75,19 @@ export type AutoCompactTrackingState = {
   nextRetryAtMs?: number
   lastFailureAtMs?: number
   // When set, bypasses shouldAutoCompact() token threshold check.
-  // Used by memory pressure and message count guards to force compaction
-  // even when token usage is below the normal autocompact threshold.
-  forceReason?: 'memory-pressure' | 'message-count'
+  // Memory pressure and hard message-count are safety guards that also bypass
+  // user opt-outs; user message-count still respects auto-compact settings.
+  forceReason?: 'memory-pressure' | 'hard-message-count' | 'user-message-count'
+  // Wall-clock time of the most recent failure from a forced compaction
+  // (memory-pressure or message-count). Distinct from `lastFailureAtMs`,
+  // which records every compaction failure regardless of source. Issue
+  // #1373 follow-up: a forced message-count attempt that fails can
+  // otherwise re-fire on every over-cap turn because the query loop
+  // re-sets `forceReason` before the breaker cool-down has elapsed.
+  // The cap check uses this together with the breaker cool-down to gate
+  // the re-trigger without giving up the safety-net guarantee: token-
+  // threshold trips (no `forceReason`) still bypass as today.
+  lastForcedFailureAtMs?: number
 }
 
 export const AUTOCOMPACT_BUFFER_TOKENS = 13_000
@@ -91,6 +107,33 @@ export const MIN_AUTOCOMPACT_FAILURE_COOLDOWN_MS = 10_000
 // in a single session, wasting ~250K API calls/day globally.
 export const MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES = 3
 
+/**
+ * Hard safety-net cap on the active message count. Independent of the
+ * token-based auto-compact threshold, which the circuit breaker can stall.
+ *
+ * When the conversation exceeds this many messages, the query loop sets
+ * `forceReason: 'hard-message-count'` on the autoCompactTracking state, which
+ * forces an immediate compaction attempt even while the breaker is in
+ * cooldown. Issue #1373: without this, a single summarization failure that
+ * trips the breaker can let `state.messages` grow without bound until the
+ * Node heap OOMs.
+ *
+ * The default (1000) is generous — a normal session is well under 200
+ * messages — so this only fires for runaway growth from a stalled breaker
+ * or wedged token accounting. Overridable per-deployment via
+ * `OPENCLAUDE_MAX_ACTIVE_MESSAGES_HARD_CAP`. Set to `0` to disable (not
+ * recommended in production).
+ *
+ * This is a runtime safety net, NOT a user setting. The forced message-count
+ * path bypasses `isAutoCompactEnabled()` — `DISABLE_COMPACT`,
+ * `DISABLE_AUTO_COMPACT`, and `autoCompactEnabled: false` in user config do
+ * NOT disable the hard cap. The only opt-out is the `=0` env value above.
+ * (For a per-user opt-in cap that DOES respect the user's auto-compact
+ * settings, see `OPENCLAUDE_MAX_ACTIVE_MESSAGES` /
+ * `maxMessagesCompactionThreshold`.)
+ */
+export const MAX_ACTIVE_MESSAGES_HARD_CAP = 1000
+
 export function getAutoCompactFailureCooldownMs(): number {
   const override = process.env.OPENCLAUDE_AUTOCOMPACT_FAILURE_COOLDOWN_MS
   if (override) {
@@ -105,6 +148,26 @@ export function getAutoCompactFailureCooldownMs(): number {
     }
   }
   return AUTOCOMPACT_FAILURE_COOLDOWN_MS
+}
+
+/**
+ * Resolve the hard cap. Reads `OPENCLAUDE_MAX_ACTIVE_MESSAGES_HARD_CAP` if set
+ * to a positive integer; otherwise returns `MAX_ACTIVE_MESSAGES_HARD_CAP`.
+ * `0` is treated as "disabled" (off). Non-numeric or negative values fall
+ * back to the constant. The strict-integer regex matches the pattern used by
+ * `getAutoCompactFailureCooldownMs` so the two env-var overrides behave
+ * consistently.
+ */
+export function getMaxActiveMessagesHardCap(): number {
+  const override = process.env.OPENCLAUDE_MAX_ACTIVE_MESSAGES_HARD_CAP
+  if (override) {
+    const trimmed = override.trim()
+    const parsed = Number(trimmed)
+    if (/^\d+$/.test(trimmed) && Number.isSafeInteger(parsed) && parsed >= 0) {
+      return parsed
+    }
+  }
+  return MAX_ACTIVE_MESSAGES_HARD_CAP
 }
 
 export function resolveAutoCompactCircuitBreakerState(args: {
@@ -268,10 +331,15 @@ export async function shouldAutoCompact(
   // pre-snip context, so tokenCountWithEstimation can't see the savings.
   // Subtract the rough-delta that snip already computed.
   snipTokensFreed = 0,
-  // When true, skip the token-threshold check but still run all guards
-  // (recursion, disabled, reactive-only, context-collapse). Used by
-  // forceReason to bypass only the token gate, not the safety guards.
-  skipTokenCheck = false,
+  // When set, the query loop has stamped a `forceReason` on tracking and
+  // routed the call through here. All forced reasons bypass the token-threshold
+  // check. Only runtime safety nets (`memory-pressure`, `hard-message-count`)
+  // bypass the `isAutoCompactEnabled()` user-opt-out guard (DISABLE_COMPACT,
+  // DISABLE_AUTO_COMPACT, autoCompactEnabled=false). The user-configured
+  // message cap is an auto-compact trigger, so it must still respect those
+  // opt-outs. Other guards (recursion in forked agents, REACTIVE_COMPACT,
+  // CONTEXT_COLLAPSE) still apply — those are real safety constraints.
+  forceReason?: AutoCompactTrackingState['forceReason'],
 ): Promise<boolean> {
   // Recursion guards. session_memory and compact are forked agents that
   // would deadlock.
@@ -289,7 +357,11 @@ export async function shouldAutoCompact(
     }
   }
 
-  if (!isAutoCompactEnabled()) {
+  const bypassUserOptOuts =
+    forceReason === 'memory-pressure' || forceReason === 'hard-message-count'
+
+  // Safety-net forced calls bypass `isAutoCompactEnabled()` — see the param doc.
+  if (!bypassUserOptOuts && !isAutoCompactEnabled()) {
     return false
   }
 
@@ -335,8 +407,10 @@ export async function shouldAutoCompact(
     }
   }
 
-  if (skipTokenCheck) {
-    logForDebugging('autocompact: skipping token threshold check (forced)')
+  if (forceReason) {
+    logForDebugging(
+      `autocompact: skipping token threshold check (forced: ${forceReason})`,
+    )
     return true
   }
 
@@ -371,26 +445,48 @@ export async function autoCompactIfNeeded(
   lastFailureAtMs?: number
   circuitBreakerActive?: boolean
   circuitBreakerTripped?: boolean
+  // Set on a forced-attempt failure (memory-pressure or message-count);
+  // undefined for non-forced failures and on success. See the type-level
+  // note on `AutoCompactTrackingState.lastForcedFailureAtMs`.
+  lastForcedFailureAtMs?: number
 }> {
-  if (isEnvTruthy(process.env.DISABLE_COMPACT)) {
+  // Force compaction if a pressure/count signal set forceReason.
+  // Consume the flag so it only forces one compaction cycle.
+  // Resolve `forcedBy` before the `DISABLE_COMPACT` early-return so the
+  // safety-net forced path bypasses BOTH that env var AND
+  // `isAutoCompactEnabled()` (issue #1373 follow-up, CodeRabbit). The hard cap
+  // and memory pressure are runtime safety nets, not user settings — the only
+  // documented opt-out for the hard cap is
+  // `OPENCLAUDE_MAX_ACTIVE_MESSAGES_HARD_CAP=0`, and a user who flipped
+  // `DISABLE_COMPACT` did not opt out of the OOM guard. The user-configured
+  // message-count threshold is not a safety net, so it still respects opt-outs.
+  // The other guards (recursion, REACTIVE_COMPACT, CONTEXT_COLLAPSE) still
+  // apply — they are safety constraints, not opt-outs.
+  const forcedBy = tracking?.forceReason
+  const bypassUserOptOuts =
+    forcedBy === 'memory-pressure' || forcedBy === 'hard-message-count'
+  if (tracking?.forceReason) {
+    tracking.forceReason = undefined
+  }
+  // Safety-net forced calls bypass the DISABLE_COMPACT early-return (see
+  // above). Non-safety calls still honor it, matching the long-standing
+  // behavior for manual /compact, token-threshold auto-compact, and the
+  // user-configured message-count threshold.
+  if (!bypassUserOptOuts && isEnvTruthy(process.env.DISABLE_COMPACT)) {
     return { wasCompacted: false }
   }
 
   const model = toolUseContext.options.mainLoopModel
-  // Force compaction if a pressure/count signal set forceReason.
-  // Consume the flag so it only forces one compaction cycle.
-  // Pass skipTokenCheck to shouldAutoCompact so safety guards
-  // (disabled, reactive-only, context-collapse, recursion) still apply.
-  const forcedBy = tracking?.forceReason
-  if (tracking?.forceReason) {
-    tracking.forceReason = undefined
-  }
+  // Forward the resolved `forceReason` to shouldAutoCompact so all forced
+  // reasons skip the token threshold, while only safety-net reasons bypass
+  // user opt-outs. The other guards (recursion, REACTIVE_COMPACT,
+  // CONTEXT_COLLAPSE) still apply — they are safety constraints, not opt-outs.
   const shouldCompact = await shouldAutoCompact(
     messages,
     model,
     querySource,
     snipTokensFreed,
-    !!forcedBy,
+    forcedBy,
   )
 
   if (!shouldCompact) {
@@ -407,13 +503,26 @@ export async function autoCompactIfNeeded(
 
   const now = Date.now()
   const cooldownMs = getAutoCompactFailureCooldownMs()
+
+  // Forced compactions (memory-pressure, message-count, or session-resume
+  // overrides) bypass the cool-down skip. The breaker's job is to avoid
+  // retry storms on token-threshold-driven compactions; an explicit force
+  // signal says "we know this is risky, do it anyway" — and without honoring
+  // it, a tripped breaker can let state.messages grow without bound until
+  // the Node heap OOMs (issue #1373).
+  //
+  // We still count the attempt against `consecutiveFailures` and update
+  // `nextRetryAtMs` on failure, so a half-open failure re-trips instead of
+  // silently retrying every turn.
+  const isForced = forcedBy !== undefined
+
   const breakerState = resolveAutoCompactCircuitBreakerState({
     tracking,
     nowMs: now,
     cooldownMs,
   })
 
-  if (breakerState.action === 'skip') {
+  if (breakerState.action === 'skip' && !isForced) {
     return {
       wasCompacted: false,
       consecutiveFailures: breakerState.consecutiveFailures,
@@ -423,11 +532,21 @@ export async function autoCompactIfNeeded(
     }
   }
 
+  // After the early-return above, breakerState must be the 'allow' branch
+  // (which carries `wasHalfOpen` and `effectiveConsecutiveFailures`). Forced
+  // compactions go through this branch too — they share the same shape even
+  // though we don't apply the half-open counter reset for them.
+  const allowState = breakerState.action === 'allow' ? breakerState : null
+  const wasHalfOpen = allowState?.wasHalfOpen === true
+  const effectiveConsecutiveFailures =
+    allowState?.effectiveConsecutiveFailures ??
+    Math.max(0, tracking?.consecutiveFailures ?? 0)
+
   const effectiveTracking: AutoCompactTrackingState | undefined =
-    tracking && breakerState.wasHalfOpen
+    tracking && wasHalfOpen && !isForced
       ? {
           ...tracking,
-          consecutiveFailures: breakerState.effectiveConsecutiveFailures,
+          consecutiveFailures: effectiveConsecutiveFailures,
           nextRetryAtMs: undefined,
         }
       : tracking
@@ -484,6 +603,26 @@ export async function autoCompactIfNeeded(
     // and the old message UUID will no longer exist after the REPL replaces messages
     setLastSummarizedMessageId(undefined)
     runPostCompactCleanup(querySource)
+    // Issue #1373: reset the session-level breaker-trip state on a
+    // successful session-memory compaction. The state must be cleared
+    // by every successful-compaction call site (auto session-memory,
+    // auto traditional, manual /compact session-memory, manual
+    // /compact traditional). It cannot live in `runPostCompactCleanup`
+    // because that helper is also called from `clearSessionCaches`
+    // on resume/continue, which is not a compaction event — clearing
+    // there would silently reset recovery state without a real
+    // compaction succeeding. Microcompact intentionally does not
+    // call this.
+    //
+    // Subagent guard: `breakerTripStore` is module-level, and
+    // subagents (agent:*) share the process with the main thread.
+    // A subagent's success must not clear the main session's
+    // "auto-compact paused" signal — the recovery is per-session,
+    // not per-compaction. Reuse the same predicate as
+    // `runPostCompactCleanup` so the two stay in sync.
+    if (isMainThreadCompact(querySource)) {
+      clearBreakerTrippedState(getSessionId())
+    }
     // Reset cache read baseline so the post-compact drop isn't flagged as a
     // break. compactConversation does this internally; SM-compact doesn't.
     // BQ 2026-03-01: missing this made 20% of tengu_prompt_cache_break events
@@ -514,6 +653,19 @@ export async function autoCompactIfNeeded(
     // and the old message UUID will no longer exist in the new messages array
     setLastSummarizedMessageId(undefined)
     runPostCompactCleanup(querySource)
+    // Issue #1373: reset the session-level breaker-trip state on a
+    // successful traditional compaction. See the session-memory
+    // success path above for the full rationale; the same funnel
+    // constraint applies — `runPostCompactCleanup` is also called
+    // from `clearSessionCaches` on resume/continue, so the reset
+    // must live at successful-compaction call sites, not in the
+    // shared helper.
+    //
+    // Subagent guard: same as above — `breakerTripStore` is
+    // module-level and shared with the main thread.
+    if (isMainThreadCompact(querySource)) {
+      clearBreakerTrippedState(getSessionId())
+    }
 
     return {
       wasCompacted: true,
@@ -526,10 +678,8 @@ export async function autoCompactIfNeeded(
     if (wasUserAbort) {
       return {
         wasCompacted: false,
-        consecutiveFailures: breakerState.effectiveConsecutiveFailures,
-        nextRetryAtMs: breakerState.wasHalfOpen
-          ? undefined
-          : tracking?.nextRetryAtMs,
+        consecutiveFailures: effectiveConsecutiveFailures,
+        nextRetryAtMs: wasHalfOpen ? undefined : tracking?.nextRetryAtMs,
         circuitBreakerActive: false,
         circuitBreakerTripped: false,
       }
@@ -540,7 +690,7 @@ export async function autoCompactIfNeeded(
     // The caller threads this through autoCompactTracking so the
     // next query loop iteration can skip futile retry attempts until cooldown.
     const nextFailures = Math.min(
-      breakerState.effectiveConsecutiveFailures + 1,
+      effectiveConsecutiveFailures + 1,
       MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES,
     )
     const circuitBreakerTripped =
@@ -554,6 +704,22 @@ export async function autoCompactIfNeeded(
         `autocompact: circuit breaker tripped after ${nextFailures} consecutive failures — retrying after cooldown`,
         { level: 'warn' },
       )
+      // Surface the trip to the breaker-trip store (issue #1373). The REPL
+      // and SDK can read this to show "auto-compact paused, retrying in N
+      // minutes" instead of failing silently while state.messages grows.
+      //
+      // Subagent guard: a subagent failure must not mark the main
+      // session's breaker as tripped — the recovery signal is
+      // per-session, and a subagent's compactConversation failure is
+      // not the main session's failure. `breakerTripStore` is
+      // module-level, so without this guard a wedged subagent would
+      // make the main session look paused for 5 minutes.
+      if (isMainThreadCompact(querySource)) {
+        recordBreakerTripped(getSessionId(), {
+          failureCount: nextFailures,
+          trippedAtMs: failureAtMs,
+        })
+      }
     }
     return {
       wasCompacted: false,
@@ -562,6 +728,11 @@ export async function autoCompactIfNeeded(
       lastFailureAtMs: failureAtMs,
       circuitBreakerActive: circuitBreakerTripped,
       circuitBreakerTripped,
+      // Only forced attempts write this so the cap-check gate can tell
+      // a token-threshold trip (no forced attempt yet) apart from a
+      // recent forced-attempt failure. See
+      // `AutoCompactTrackingState.lastForcedFailureAtMs`.
+      lastForcedFailureAtMs: isForced ? failureAtMs : undefined,
     }
   }
 }

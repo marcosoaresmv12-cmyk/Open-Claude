@@ -7,7 +7,9 @@ import type { CanUseToolFn } from './hooks/useCanUseTool.js'
 import { FallbackTriggeredError } from './services/api/withRetry.js'
 import {
   calculateTokenWarningState,
+  getAutoCompactFailureCooldownMs,
   getAutoCompactThreshold,
+  getMaxActiveMessagesHardCap,
   isAutoCompactEnabled,
   MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES,
   type AutoCompactTrackingState,
@@ -568,26 +570,151 @@ async function* queryLoop(
     const canForceCompact =
       querySource !== 'compact' && querySource !== 'session_memory'
     if (canForceCompact) {
+      // Issue #1373: the hard message-count cap is a safety net, not a user
+      // setting. It exists to prevent `state.messages` from growing without
+      // bound when the token-based auto-compact circuit breaker is engaged
+      // and we keep accruing new turns. Always active; opt out only by
+      // setting OPENCLAUDE_MAX_ACTIVE_MESSAGES_HARD_CAP=0.
+      //
+      // The forced `hard-message-count` path bypasses `isAutoCompactEnabled()`
+      // downstream in `shouldAutoCompact` — `DISABLE_COMPACT`,
+      // `DISABLE_AUTO_COMPACT`, and `autoCompactEnabled: false` do NOT
+      // disable this safety net (those are user token-threshold opt-outs,
+      // and the hard cap is a runtime OOM guard).
+      const hardCap = getMaxActiveMessagesHardCap()
       const configSetting = normalizeMaxMessagesCompactionThreshold(
         getGlobalConfig().maxMessagesCompactionThreshold,
       )
       const envSetting = process.env.OPENCLAUDE_MAX_ACTIVE_MESSAGES
-      const maxActiveMessages = configSetting !== 'off'
+      const userCap = configSetting !== 'off'
         ? Number.parseInt(configSetting, 10)
         : envSetting
           ? Number.parseInt(envSetting, 10)
           : 0
 
-      if (maxActiveMessages > 0 && messagesForQuery.length > maxActiveMessages) {
+      const hardCapExceeded = hardCap > 0 && messagesForQuery.length > hardCap
+      const userCapExceeded = userCap > 0 && messagesForQuery.length > userCap
+
+      // Issue #1373 follow-up: gate the forced-compaction re-trigger on
+      // the breaker cool-down so a continuing provider failure doesn't
+      // fire `compactConversation` on every forced turn. The guard only
+      // suppresses re-fires — the safety net is preserved because:
+      //   1. `lastForcedFailureAtMs` is only written by a forced-attempt
+      //      failure, so a token-threshold trip that happens to leave
+      //      `nextRetryAtMs` in the future still re-fires (no
+      //      `lastForcedFailureAtMs` to gate on).
+      //   2. After the cool-down elapses naturally
+      //      (`lastForcedFailureAtMs + cooldownMs <= now`), the forced
+      //      path re-fires and compaction eventually happens.
+      //
+      // The two checks below are independent. `nextRetryAtMs` is the
+      // primary signal from the breaker's skip path, but it can be
+      // cleared by a non-forced skip on a subsequent forced turn
+      // (e.g. token-threshold compaction returns breaker metadata with
+      // no `nextRetryAtMs`, and the query loop `delete`s it on the
+      // next iteration). The belt-and-suspenders check on
+      // `lastForcedFailureAtMs` runs even when `nextRetryAtMs` is gone,
+      // so the forced path doesn't re-fire while the provider is still
+      // recovering.
+      //
+      // Both forced-reason sources — message-count cap and memory
+      // pressure — gate their restamp on this flag. A failed forced
+      // attempt of either kind sets `lastForcedFailureAtMs`; the gate
+      // is symmetric and the cool-down is shared.
+      //
+      // The cool-down window from `lastForcedFailureAtMs` is the
+      // authoritative gate. `nextRetryAtMs` is the breaker's skip
+      // signal, but it can belong to a token-threshold trip that has
+      // nothing to do with the forced path — honoring it here would
+      // let a normal breaker trip suppress the hard-cap safety net
+      // even though the forced cool-down has already expired. So we
+      // only treat `nextRetryAtMs` as primary evidence when
+      // `lastForcedFailureAtMs` is still inside its own cool-down
+      // window; otherwise the field is treated as unrelated and
+      // ignored, so the hard cap can stamp its force reason. The
+      // belt-and-suspenders check on `lastForcedFailureAtMs` then
+      // guarantees the forced path doesn't re-fire while the
+      // provider is still recovering.
+      const forcedCooldownActive = (() => {
+        const lastForced = tracking?.lastForcedFailureAtMs
+        if (typeof lastForced !== 'number' || !Number.isFinite(lastForced)) {
+          return false
+        }
+        const inForcedWindow =
+          Date.now() - lastForced < getAutoCompactFailureCooldownMs()
+        if (!inForcedWindow) {
+          // Forced cool-down has expired. Any `nextRetryAtMs` in the
+          // store belongs to a later, unrelated token-threshold trip
+          // and must not gate the hard cap (or memory-pressure)
+          // safety net. Issue #1373 follow-up: returning false here
+          // is what allows the hard cap to restamp `forceReason:
+          // 'hard-message-count'` after the forced cool-down has
+          // elapsed.
+          return false
+        }
+        // Forced cool-down is still active. Honor `nextRetryAtMs` as
+        // a primary signal when present — the breaker may have moved
+        // the retry time forward (or it may have been cleared by a
+        // non-forced skip on a subsequent turn). Either way the
+        // natural cool-down window from `lastForcedFailureAtMs` is
+        // the authoritative gate.
+        const nextRetry = tracking?.nextRetryAtMs
+        if (typeof nextRetry === 'number' && Number.isFinite(nextRetry)) {
+          if (Date.now() < nextRetry) {
+            return true
+          }
+        }
+        return true
+      })()
+
+      if (
+        (hardCapExceeded || userCapExceeded) &&
+        !forcedCooldownActive
+      ) {
+        if (hardCapExceeded) {
+          logForDebugging(
+            `autocompact: hard message-count cap reached (${messagesForQuery.length} > ${hardCap}) — forcing compaction`,
+          )
+        } else {
+          logForDebugging(
+            `autocompact: user message-count cap reached (${messagesForQuery.length} > ${userCap}) — requesting compaction`,
+          )
+        }
         tracking = {
           ...(tracking ?? { compacted: false, turnId: '', turnCounter: 0 }),
-          forceReason: 'message-count',
+          forceReason: hardCapExceeded
+            ? 'hard-message-count'
+            : 'user-message-count',
         }
+      } else if (
+        (hardCapExceeded || userCapExceeded) &&
+        forcedCooldownActive
+      ) {
+        const deferredCap = hardCapExceeded ? hardCap : userCap
+        logForDebugging(
+          `autocompact: message-count cap reached (${messagesForQuery.length} > ${deferredCap}) but cool-down active — deferring forced compaction`,
+        )
       }
       if (consumeCompactionRequest()) {
-        tracking = {
-          ...(tracking ?? { compacted: false, turnId: '', turnCounter: 0 }),
-          forceReason: tracking?.forceReason ?? 'memory-pressure',
+        if (forcedCooldownActive) {
+          // Pressure monitor (`src/utils/memoryPressure.ts`) keeps
+          // re-arming the request for as long as RSS stays elevated,
+          // so without this gate a forced memory-pressure attempt that
+          // fails would re-fire on every subsequent turn while the
+          // provider is still down. Issue #1373 follow-up: the breaker
+          // cool-down is the only place the retry storm is contained.
+          logForDebugging(
+            'autocompact: memory-pressure compaction requested but cool-down active — deferring forced compaction',
+          )
+        } else {
+          const currentForceReason = tracking?.forceReason
+          tracking = {
+            ...(tracking ?? { compacted: false, turnId: '', turnCounter: 0 }),
+            forceReason:
+              currentForceReason === 'hard-message-count'
+                ? currentForceReason
+                : 'memory-pressure',
+          }
         }
       }
     }
@@ -600,6 +727,7 @@ async function* queryLoop(
       lastFailureAtMs,
       circuitBreakerActive,
       circuitBreakerTripped,
+      lastForcedFailureAtMs,
     } = await deps.autocompact(
       messagesForQuery,
       toolUseContext,
@@ -688,7 +816,8 @@ async function* queryLoop(
       nextRetryAtMs !== undefined ||
       lastFailureAtMs !== undefined ||
       circuitBreakerActive !== undefined ||
-      circuitBreakerTripped !== undefined
+      circuitBreakerTripped !== undefined ||
+      lastForcedFailureAtMs !== undefined
     ) {
       // Autocompact returned breaker metadata. Thread it through the loop so
       // cooldown can skip retry storms, expire, and then half-open retry.
@@ -705,6 +834,21 @@ async function* queryLoop(
       }
       if (lastFailureAtMs !== undefined) {
         nextTracking.lastFailureAtMs = lastFailureAtMs
+      }
+      // Carry the forced-failure timestamp forward when the call didn't
+      // return one. `autoCompactIfNeeded` only writes
+      // `lastForcedFailureAtMs` on a forced-attempt failure; on a
+      // non-forced skip (token-threshold skip, half-open skip, success)
+      // the field is undefined. Clearing it on those turns would drop
+      // the cap-check cool-down signal after the first skipped turn and
+      // re-arm the retry storm. We only overwrite the stored value when
+      // the call hands us a fresh forced-failure timestamp; the natural
+      // cap-check gate (`now - lastForcedFailureAtMs < cooldownMs`) is
+      // what eventually expires the cool-down.
+      if (lastForcedFailureAtMs !== undefined) {
+        nextTracking.lastForcedFailureAtMs = lastForcedFailureAtMs
+      } else if (nextTracking.lastForcedFailureAtMs === undefined) {
+        // First time we see this field: nothing to preserve.
       }
       tracking = nextTracking
       updateAutoCompactTracking(tracking)
@@ -844,14 +988,24 @@ async function* queryLoop(
         isAboveAutoCompactThreshold ||
         ((circuitBreakerActive === true || circuitBreakerTripped === true) &&
           tokenUsage >= getAutoCompactThreshold(model))
-      if (isAboveBreakerThreshold) {
+      const isInForcedCooldown =
+        tracking?.forceReason &&
+        tracking?.lastForcedFailureAtMs &&
+        tracking?.nextRetryAtMs &&
+        Date.now() < tracking.nextRetryAtMs
+      const isInMessageCountCooldown = tracking?.forceReason === 'hard-message-count'
+      if (isAboveBreakerThreshold || isInForcedCooldown) {
         const nowMs = Date.now()
         const retryDelayMs =
           tracking.nextRetryAtMs !== undefined
             ? tracking.nextRetryAtMs - nowMs
             : undefined
         const content =
-          retryDelayMs !== undefined && retryDelayMs > 0
+          isInMessageCountCooldown && retryDelayMs !== undefined && retryDelayMs > 0
+            ? 'The conversation is over the message count hard cap, but automatic compaction is cooling down after repeated failures. ' +
+              'OpenClaude stopped before sending another request. ' +
+              `Retry after ${formatAutoCompactRetryDelay(retryDelayMs)}, run /compact, or start a new session with /new.`
+            : retryDelayMs !== undefined && retryDelayMs > 0
             ? 'The conversation is over the auto-compact threshold, but automatic compaction is cooling down after repeated failures. ' +
               'OpenClaude stopped before sending another oversized request. ' +
               `Retry after ${formatAutoCompactRetryDelay(retryDelayMs)}, run /compact, or start a new session with /new.`

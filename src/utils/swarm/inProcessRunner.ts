@@ -1246,6 +1246,17 @@ export async function runInProcessTeammate(
               break
             }
 
+            // Check for compact_boundary message and prune allMessages if present
+            if (message.type === 'system' && message.subtype === 'compact_boundary') {
+              // Prune allMessages to match the compacted state from runAgent
+              // This ensures the in-process teammate's allMessages buffer aligns with the
+              // QueryEngine's compacted state after hard-cap compaction
+              // Reset to empty after every compact boundary, mirroring the post-compact message stream
+              // (whether there's a preservedSegment or not, the compact boundary indicates
+              // the allMessages buffer should reflect the compacted state)
+              allMessages.splice(0, allMessages.length)
+            }
+
             iterationMessages.push(message)
             allMessages.push(message)
 

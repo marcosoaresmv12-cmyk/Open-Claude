@@ -11,6 +11,7 @@ import {
   acquireSharedMutationLock,
   releaseSharedMutationLock,
 } from '../../test/sharedMutationLock.js'
+import { getSessionId } from '../../bootstrap/state.js'
 import type { Message } from '../../types/message.js'
 import * as realConfig from '../../utils/config.js'
 
@@ -19,12 +20,17 @@ const USER_ABORT_MESSAGE = 'API Error: Request was aborted.'
 type ImportAutoCompactOptions = {
   compactConversation?: ReturnType<typeof mock>
   trySessionMemoryCompaction?: ReturnType<typeof mock>
+  // Overrides `getGlobalConfig().autoCompactEnabled`. When omitted, defaults
+  // to `true` (matches the long-standing helper behavior).
+  autoCompactEnabled?: boolean
 }
 
 async function importAutoCompact(options: ImportAutoCompactOptions = {}) {
   mock.module('../../utils/config.js', () => ({
     ...realConfig,
-    getGlobalConfig: () => ({ autoCompactEnabled: true }),
+    getGlobalConfig: () => ({
+      autoCompactEnabled: options.autoCompactEnabled ?? true,
+    }),
   }))
   if (options.compactConversation) {
     mock.module('./compact.js', () => ({
@@ -74,6 +80,8 @@ const SAVED_ENV = {
     process.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE,
   OPENCLAUDE_AUTOCOMPACT_FAILURE_COOLDOWN_MS:
     process.env.OPENCLAUDE_AUTOCOMPACT_FAILURE_COOLDOWN_MS,
+  OPENCLAUDE_MAX_ACTIVE_MESSAGES_HARD_CAP:
+    process.env.OPENCLAUDE_MAX_ACTIVE_MESSAGES_HARD_CAP,
   DISABLE_COMPACT: process.env.DISABLE_COMPACT,
   DISABLE_AUTO_COMPACT: process.env.DISABLE_AUTO_COMPACT,
 }
@@ -95,6 +103,7 @@ beforeEach(async () => {
   delete process.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS
   delete process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW
   delete process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS
+  delete process.env.OPENCLAUDE_MAX_ACTIVE_MESSAGES_HARD_CAP
 })
 
 afterEach(() => {
@@ -777,5 +786,714 @@ describe('autoCompactIfNeeded circuit breaker', () => {
     expect(result.circuitBreakerActive).toBe(false)
     expect(result.consecutiveFailures).toBe(0)
     expect(result.nextRetryAtMs).toBeUndefined()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Issue #1373: hard message-count cap + forced-compaction bypass of the
+// circuit breaker. The original symptom was that the breaker would latch
+// permanently once tripped, letting state.messages grow without bound until
+// the Node heap OOMed. The fix has two parts:
+//   1. The query loop now enforces a hard cap on message count and sets
+//      forceReason='hard-message-count' when crossed.
+//   2. autoCompactIfNeeded honors forceReason even when the breaker is in
+//      cool-down (the breaker exists to prevent retry storms on token
+//      thresholds, not to block an explicit force signal).
+// ---------------------------------------------------------------------------
+
+describe('hard cap + forced-compaction bypass (issue #1373)', () => {
+  beforeEach(() => {
+    process.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE = '1'
+    process.env.OPENCLAUDE_AUTOCOMPACT_FAILURE_COOLDOWN_MS = '5000'
+  })
+
+  test('hard-message-count forceReason triggers compaction through an active breaker', async () => {
+    const compactConversation = mock(async () => compactResult())
+    const trySessionMemoryCompaction = mock(async () => null)
+    const { autoCompactIfNeeded, MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES } =
+      await importAutoCompact({
+        compactConversation,
+        trySessionMemoryCompaction,
+      })
+
+    const messages = overThresholdMessages()
+    const tracking = {
+      compacted: false,
+      turnCounter: 0,
+      turnId: 'turn',
+      consecutiveFailures: MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES,
+      nextRetryAtMs: Date.now() + 60_000,
+      forceReason: 'hard-message-count' as const,
+    }
+    const result = await autoCompactIfNeeded(
+      messages,
+      toolUseContext(),
+      cacheSafeParams(messages),
+      'repl_main_thread',
+      tracking,
+    )
+
+    expect(compactConversation).toHaveBeenCalledTimes(1)
+    expect(result.wasCompacted).toBe(true)
+    expect(result.consecutiveFailures).toBe(0)
+    // forceReason is one-shot: consumed so a follow-up turn with the same
+    // tracking won't force another compaction unless the cap re-trips.
+    expect(tracking.forceReason).toBeUndefined()
+  })
+
+  test('hard-message-count forceReason still records cooldown on a continuing failure', async () => {
+    const compactConversation = mock(async () => {
+      throw new Error('provider still down')
+    })
+    const trySessionMemoryCompaction = mock(async () => null)
+    const { autoCompactIfNeeded, MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES } =
+      await importAutoCompact({
+        compactConversation,
+        trySessionMemoryCompaction,
+      })
+
+    const messages = overThresholdMessages()
+    const before = Date.now()
+    const result = await autoCompactIfNeeded(
+      messages,
+      toolUseContext(),
+      cacheSafeParams(messages),
+      'repl_main_thread',
+      {
+        compacted: false,
+        turnCounter: 0,
+        turnId: 'turn',
+        consecutiveFailures: MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES,
+        nextRetryAtMs: Date.now() - 1, // cooldown expired
+        forceReason: 'hard-message-count',
+      },
+    )
+    const after = Date.now()
+
+    // Forced attempt must run even though the breaker was about to re-engage
+    // from the half-open probe; the failure then re-trips cleanly.
+    expect(compactConversation).toHaveBeenCalledTimes(1)
+    expect(result.wasCompacted).toBe(false)
+    expect(result.consecutiveFailures).toBe(
+      MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES,
+    )
+    expect(result.circuitBreakerTripped).toBe(true)
+    expect(result.nextRetryAtMs).toBeGreaterThan(Date.now())
+    // Forced-attempt failure timestamp is recorded (used by the cap-check
+    // gate in src/query.ts to prevent retry storms). Bounded by the wall
+    // clock to avoid timing flakiness on slow CI.
+    expect(result.lastForcedFailureAtMs).toBeGreaterThanOrEqual(before)
+    expect(result.lastForcedFailureAtMs).toBeLessThanOrEqual(after)
+  })
+
+  test('memory-pressure forceReason also bypasses the breaker', async () => {
+    const compactConversation = mock(async () => compactResult())
+    const trySessionMemoryCompaction = mock(async () => null)
+    const { autoCompactIfNeeded, MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES } =
+      await importAutoCompact({
+        compactConversation,
+        trySessionMemoryCompaction,
+      })
+
+    const messages = overThresholdMessages()
+    const result = await autoCompactIfNeeded(
+      messages,
+      toolUseContext(),
+      cacheSafeParams(messages),
+      'repl_main_thread',
+      {
+        compacted: false,
+        turnCounter: 0,
+        turnId: 'turn',
+        consecutiveFailures: MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES,
+        nextRetryAtMs: Date.now() + 60_000,
+        forceReason: 'memory-pressure',
+      },
+    )
+
+    expect(compactConversation).toHaveBeenCalledTimes(1)
+    expect(result.wasCompacted).toBe(true)
+    expect(result.consecutiveFailures).toBe(0)
+  })
+
+  test('non-forced failure leaves lastForcedFailureAtMs undefined', async () => {
+    // Issue #1373 follow-up: only forced attempts set
+    // lastForcedFailureAtMs. A token-threshold failure (no forceReason)
+    // must not be conflated with a forced-attempt failure, otherwise
+    // the cap-check gate would suppress the safety-net re-fire for the
+    // very case jatmn's review identified as needing protection.
+    const compactConversation = mock(async () => {
+      throw new Error('token-threshold failure')
+    })
+    const trySessionMemoryCompaction = mock(async () => null)
+    const { autoCompactIfNeeded, MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES } =
+      await importAutoCompact({
+        compactConversation,
+        trySessionMemoryCompaction,
+      })
+
+    const messages = overThresholdMessages()
+    const result = await autoCompactIfNeeded(
+      messages,
+      toolUseContext(),
+      cacheSafeParams(messages),
+      'repl_main_thread',
+      {
+        compacted: false,
+        turnCounter: 0,
+        turnId: 'turn',
+        consecutiveFailures: MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES,
+        nextRetryAtMs: Date.now() - 1, // cooldown expired
+        // No forceReason — this is a regular token-threshold attempt.
+      },
+    )
+
+    expect(compactConversation).toHaveBeenCalledTimes(1)
+    expect(result.wasCompacted).toBe(false)
+    expect(result.circuitBreakerTripped).toBe(true)
+    expect(result.lastForcedFailureAtMs).toBeUndefined()
+  })
+
+  // Issue #1373 follow-up (CodeRabbit): the hard message-count cap and
+  // memory-pressure are runtime safety nets, not user settings. The forced
+  // path MUST bypass `isAutoCompactEnabled()` (DISABLE_AUTO_COMPACT,
+  // autoCompactEnabled=false) so users who opted out of token-threshold
+  // autocompact still get the OOM safety net.
+  test('hard-message-count forceReason bypasses DISABLE_AUTO_COMPACT', async () => {
+    process.env.DISABLE_AUTO_COMPACT = '1'
+    try {
+      const compactConversation = mock(async () => compactResult())
+      const trySessionMemoryCompaction = mock(async () => null)
+      const { autoCompactIfNeeded } = await importAutoCompact({
+        compactConversation,
+        trySessionMemoryCompaction,
+      })
+
+      const messages = overThresholdMessages()
+      const result = await autoCompactIfNeeded(
+        messages,
+        toolUseContext(),
+        cacheSafeParams(messages),
+        'repl_main_thread',
+        {
+          compacted: false,
+          turnCounter: 0,
+          turnId: 'turn',
+          forceReason: 'hard-message-count',
+        },
+      )
+
+      expect(compactConversation).toHaveBeenCalledTimes(1)
+      expect(result.wasCompacted).toBe(true)
+    } finally {
+      delete process.env.DISABLE_AUTO_COMPACT
+    }
+  })
+
+  test('hard-message-count forceReason bypasses autoCompactEnabled=false', async () => {
+    const compactConversation = mock(async () => compactResult())
+    const trySessionMemoryCompaction = mock(async () => null)
+    const { autoCompactIfNeeded } = await importAutoCompact({
+      compactConversation,
+      trySessionMemoryCompaction,
+      autoCompactEnabled: false,
+    })
+
+    const messages = overThresholdMessages()
+    const result = await autoCompactIfNeeded(
+      messages,
+      toolUseContext(),
+      cacheSafeParams(messages),
+      'repl_main_thread',
+      {
+        compacted: false,
+        turnCounter: 0,
+        turnId: 'turn',
+        forceReason: 'hard-message-count',
+      },
+    )
+
+    expect(compactConversation).toHaveBeenCalledTimes(1)
+    expect(result.wasCompacted).toBe(true)
+  })
+
+  test('user-message-count forceReason respects autoCompactEnabled=false', async () => {
+    const compactConversation = mock(async () => compactResult())
+    const trySessionMemoryCompaction = mock(async () => null)
+    const { autoCompactIfNeeded } = await importAutoCompact({
+      compactConversation,
+      trySessionMemoryCompaction,
+      autoCompactEnabled: false,
+    })
+
+    const messages = overThresholdMessages()
+    const result = await autoCompactIfNeeded(
+      messages,
+      toolUseContext(),
+      cacheSafeParams(messages),
+      'repl_main_thread',
+      {
+        compacted: false,
+        turnCounter: 0,
+        turnId: 'turn',
+        forceReason: 'user-message-count',
+      },
+    )
+
+    expect(compactConversation).not.toHaveBeenCalled()
+    expect(result.wasCompacted).toBe(false)
+  })
+
+  test('user-message-count forceReason respects DISABLE_AUTO_COMPACT', async () => {
+    process.env.DISABLE_AUTO_COMPACT = '1'
+    try {
+      const compactConversation = mock(async () => compactResult())
+      const trySessionMemoryCompaction = mock(async () => null)
+      const { autoCompactIfNeeded } = await importAutoCompact({
+        compactConversation,
+        trySessionMemoryCompaction,
+      })
+
+      const messages = overThresholdMessages()
+      const result = await autoCompactIfNeeded(
+        messages,
+        toolUseContext(),
+        cacheSafeParams(messages),
+        'repl_main_thread',
+        {
+          compacted: false,
+          turnCounter: 0,
+          turnId: 'turn',
+          forceReason: 'user-message-count',
+        },
+      )
+
+      expect(compactConversation).not.toHaveBeenCalled()
+      expect(result.wasCompacted).toBe(false)
+    } finally {
+      delete process.env.DISABLE_AUTO_COMPACT
+    }
+  })
+
+  test('user-message-count forceReason respects DISABLE_COMPACT', async () => {
+    process.env.DISABLE_COMPACT = '1'
+    try {
+      const compactConversation = mock(async () => compactResult())
+      const trySessionMemoryCompaction = mock(async () => null)
+      const { autoCompactIfNeeded } = await importAutoCompact({
+        compactConversation,
+        trySessionMemoryCompaction,
+      })
+
+      const messages = overThresholdMessages()
+      const result = await autoCompactIfNeeded(
+        messages,
+        toolUseContext(),
+        cacheSafeParams(messages),
+        'repl_main_thread',
+        {
+          compacted: false,
+          turnCounter: 0,
+          turnId: 'turn',
+          forceReason: 'user-message-count',
+        },
+      )
+
+      expect(compactConversation).not.toHaveBeenCalled()
+      expect(result.wasCompacted).toBe(false)
+    } finally {
+      delete process.env.DISABLE_COMPACT
+    }
+  })
+
+  test('user-message-count forceReason compacts when auto-compact is enabled', async () => {
+    const compactConversation = mock(async () => compactResult())
+    const trySessionMemoryCompaction = mock(async () => null)
+    const { autoCompactIfNeeded } = await importAutoCompact({
+      compactConversation,
+      trySessionMemoryCompaction,
+    })
+
+    const messages = underThresholdMessages()
+    const result = await autoCompactIfNeeded(
+      messages,
+      toolUseContext(),
+      cacheSafeParams(messages),
+      'repl_main_thread',
+      {
+        compacted: false,
+        turnCounter: 0,
+        turnId: 'turn',
+        forceReason: 'user-message-count',
+      },
+    )
+
+    expect(compactConversation).toHaveBeenCalledTimes(1)
+    expect(result.wasCompacted).toBe(true)
+  })
+
+  test('memory-pressure forceReason also bypasses autoCompactEnabled=false', async () => {
+    const compactConversation = mock(async () => compactResult())
+    const trySessionMemoryCompaction = mock(async () => null)
+    const { autoCompactIfNeeded } = await importAutoCompact({
+      compactConversation,
+      trySessionMemoryCompaction,
+      autoCompactEnabled: false,
+    })
+
+    const messages = overThresholdMessages()
+    const result = await autoCompactIfNeeded(
+      messages,
+      toolUseContext(),
+      cacheSafeParams(messages),
+      'repl_main_thread',
+      {
+        compacted: false,
+        turnCounter: 0,
+        turnId: 'turn',
+        forceReason: 'memory-pressure',
+      },
+    )
+
+    expect(compactConversation).toHaveBeenCalledTimes(1)
+    expect(result.wasCompacted).toBe(true)
+  })
+
+  // Negative control: without a forceReason, the user opt-out still wins.
+  // A user who set DISABLE_AUTO_COMPACT or autoCompactEnabled=false and
+  // whose token count is below the threshold should NOT be compacted.
+  test('no forceReason respects autoCompactEnabled=false (returns early)', async () => {
+    const compactConversation = mock(async () => compactResult())
+    const trySessionMemoryCompaction = mock(async () => null)
+    const { autoCompactIfNeeded } = await importAutoCompact({
+      compactConversation,
+      trySessionMemoryCompaction,
+      autoCompactEnabled: false,
+    })
+
+    // under-threshold messages, no forceReason: must short-circuit
+    // before compactConversation is called.
+    const messages = underThresholdMessages()
+    const result = await autoCompactIfNeeded(
+      messages,
+      toolUseContext(),
+      cacheSafeParams(messages),
+      'repl_main_thread',
+      {
+        compacted: false,
+        turnCounter: 0,
+        turnId: 'turn',
+        // No forceReason.
+      },
+    )
+
+    expect(compactConversation).not.toHaveBeenCalled()
+    expect(result.wasCompacted).toBe(false)
+  })
+
+  // DISABLE_COMPACT is the stricter opt-out (kills manual /compact too).
+  // CodeRabbit follow-up: it must NOT disable the OOM safety net either —
+  // the hard cap and memory pressure are runtime guards, and a user who
+  // flipped DISABLE_COMPACT did not opt out of the OOM prevention.
+  test('hard-message-count forceReason bypasses DISABLE_COMPACT', async () => {
+    process.env.DISABLE_COMPACT = '1'
+    try {
+      const compactConversation = mock(async () => compactResult())
+      const trySessionMemoryCompaction = mock(async () => null)
+      const { autoCompactIfNeeded } = await importAutoCompact({
+        compactConversation,
+        trySessionMemoryCompaction,
+      })
+
+      const messages = overThresholdMessages()
+      const result = await autoCompactIfNeeded(
+        messages,
+        toolUseContext(),
+        cacheSafeParams(messages),
+        'repl_main_thread',
+        {
+          compacted: false,
+          turnCounter: 0,
+          turnId: 'turn',
+          forceReason: 'hard-message-count',
+        },
+      )
+
+      expect(compactConversation).toHaveBeenCalledTimes(1)
+      expect(result.wasCompacted).toBe(true)
+    } finally {
+      delete process.env.DISABLE_COMPACT
+    }
+  })
+
+  test('memory-pressure forceReason bypasses DISABLE_COMPACT', async () => {
+    process.env.DISABLE_COMPACT = '1'
+    try {
+      const compactConversation = mock(async () => compactResult())
+      const trySessionMemoryCompaction = mock(async () => null)
+      const { autoCompactIfNeeded } = await importAutoCompact({
+        compactConversation,
+        trySessionMemoryCompaction,
+      })
+
+      const messages = overThresholdMessages()
+      const result = await autoCompactIfNeeded(
+        messages,
+        toolUseContext(),
+        cacheSafeParams(messages),
+        'repl_main_thread',
+        {
+          compacted: false,
+          turnCounter: 0,
+          turnId: 'turn',
+          forceReason: 'memory-pressure',
+        },
+      )
+
+      expect(compactConversation).toHaveBeenCalledTimes(1)
+      expect(result.wasCompacted).toBe(true)
+    } finally {
+      delete process.env.DISABLE_COMPACT
+    }
+  })
+
+  // Negative control: without a forceReason, the DISABLE_COMPACT opt-out
+  // still wins (matches the long-standing behavior for manual /compact
+  // and token-threshold auto-compact).
+  test('no forceReason respects DISABLE_COMPACT (returns early)', async () => {
+    process.env.DISABLE_COMPACT = '1'
+    try {
+      const compactConversation = mock(async () => compactResult())
+      const trySessionMemoryCompaction = mock(async () => null)
+      const { autoCompactIfNeeded } = await importAutoCompact({
+        compactConversation,
+        trySessionMemoryCompaction,
+      })
+
+      const messages = overThresholdMessages()
+      const result = await autoCompactIfNeeded(
+        messages,
+        toolUseContext(),
+        cacheSafeParams(messages),
+        'repl_main_thread',
+        {
+          compacted: false,
+          turnCounter: 0,
+          turnId: 'turn',
+          // No forceReason.
+        },
+      )
+
+      expect(compactConversation).not.toHaveBeenCalled()
+      expect(result.wasCompacted).toBe(false)
+    } finally {
+      delete process.env.DISABLE_COMPACT
+    }
+  })
+})
+
+describe('getMaxActiveMessagesHardCap', () => {
+  test('returns the constant when no env override is set', async () => {
+    delete process.env.OPENCLAUDE_MAX_ACTIVE_MESSAGES_HARD_CAP
+    const { getMaxActiveMessagesHardCap, MAX_ACTIVE_MESSAGES_HARD_CAP } =
+      await importAutoCompact()
+    expect(getMaxActiveMessagesHardCap()).toBe(MAX_ACTIVE_MESSAGES_HARD_CAP)
+    expect(MAX_ACTIVE_MESSAGES_HARD_CAP).toBeGreaterThan(0)
+  })
+
+  test('returns a positive integer env override when set', async () => {
+    process.env.OPENCLAUDE_MAX_ACTIVE_MESSAGES_HARD_CAP = '500'
+    try {
+      const { getMaxActiveMessagesHardCap } = await importAutoCompact()
+      expect(getMaxActiveMessagesHardCap()).toBe(500)
+    } finally {
+      delete process.env.OPENCLAUDE_MAX_ACTIVE_MESSAGES_HARD_CAP
+    }
+  })
+
+  test('returns 0 (disabled) when the env override is 0', async () => {
+    process.env.OPENCLAUDE_MAX_ACTIVE_MESSAGES_HARD_CAP = '0'
+    try {
+      const { getMaxActiveMessagesHardCap } = await importAutoCompact()
+      expect(getMaxActiveMessagesHardCap()).toBe(0)
+    } finally {
+      delete process.env.OPENCLAUDE_MAX_ACTIVE_MESSAGES_HARD_CAP
+    }
+  })
+
+  test('falls back to the constant on a non-numeric env value', async () => {
+    process.env.OPENCLAUDE_MAX_ACTIVE_MESSAGES_HARD_CAP = 'foo'
+    try {
+      const { getMaxActiveMessagesHardCap, MAX_ACTIVE_MESSAGES_HARD_CAP } =
+        await importAutoCompact()
+      expect(getMaxActiveMessagesHardCap()).toBe(MAX_ACTIVE_MESSAGES_HARD_CAP)
+    } finally {
+      delete process.env.OPENCLAUDE_MAX_ACTIVE_MESSAGES_HARD_CAP
+    }
+  })
+
+  test('falls back to the constant on a negative env value', async () => {
+    process.env.OPENCLAUDE_MAX_ACTIVE_MESSAGES_HARD_CAP = '-5'
+    try {
+      const { getMaxActiveMessagesHardCap, MAX_ACTIVE_MESSAGES_HARD_CAP } =
+        await importAutoCompact()
+      expect(getMaxActiveMessagesHardCap()).toBe(MAX_ACTIVE_MESSAGES_HARD_CAP)
+    } finally {
+      delete process.env.OPENCLAUDE_MAX_ACTIVE_MESSAGES_HARD_CAP
+    }
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Subagent isolation: `breakerTripStore` is module-level, and subagents
+// (agent:*) share the same Node process as the main thread. A subagent
+// auto-compact success or failure must NOT mutate the main session's
+// breaker-trip state, otherwise a wedged subagent would make the main
+// session look "auto-compact paused" for the full 5-minute cool-down —
+// or a successful subagent compact would silently clear a real main-
+// session outage. The fix gates the clear/record call sites in
+// autoCompact.ts on the same `isMainThreadCompact` predicate that
+// `runPostCompactCleanup` uses.
+// ---------------------------------------------------------------------------
+
+describe('subagent (agent:*) compactions do not corrupt the main breaker-trip store', () => {
+  beforeEach(() => {
+    process.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE = '1'
+    process.env.OPENCLAUDE_AUTOCOMPACT_FAILURE_COOLDOWN_MS = '5000'
+  })
+
+  test('a subagent success does not clear a tripped main-session breaker', async () => {
+    const compactConversation = mock(async () => compactResult())
+    const trySessionMemoryCompaction = mock(async () => null)
+    const { autoCompactIfNeeded } = await importAutoCompact({
+      compactConversation,
+      trySessionMemoryCompaction,
+    })
+
+    const { recordBreakerTripped, getBreakerTripState, clearBreakerTrippedState } =
+      await import('./compactWarningState.js')
+    const sessionId = getSessionId()
+    let breakerStateCleaned = false
+    try {
+      // Seed: main session's breaker is tripped. Without the
+      // `isMainThreadCompact` guard, a subagent success below would
+      // silently clear this and the REPL/SDK would lose the
+      // "auto-compact paused" signal.
+      recordBreakerTripped(sessionId, { failureCount: 3, trippedAtMs: Date.now() - 30_000 })
+      expect(getBreakerTripState(sessionId).tripped).toBe(true)
+
+      const messages = overThresholdMessages()
+      const result = await autoCompactIfNeeded(
+        messages,
+        toolUseContext(),
+        cacheSafeParams(messages),
+        'agent:worker',
+        { compacted: false, turnCounter: 0, turnId: 'turn' },
+      )
+      expect(result.wasCompacted).toBe(true)
+
+      // Main session's breaker must remain tripped. A subagent success
+      // is not a main-thread recovery event.
+      expect(getBreakerTripState(sessionId).tripped).toBe(true)
+      expect(getBreakerTripState(sessionId).lastFailureCount).toBe(3)
+    } finally {
+      clearBreakerTrippedState(sessionId)
+      breakerStateCleaned = true
+    }
+    expect(breakerStateCleaned).toBe(true)
+  })
+
+  test('a subagent failure does not record a trip on the main-session breaker', async () => {
+    const compactConversation = mock(async () => {
+      throw new Error('subagent provider down')
+    })
+    const trySessionMemoryCompaction = mock(async () => null)
+    const { autoCompactIfNeeded, MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES } =
+      await importAutoCompact({
+        compactConversation,
+        trySessionMemoryCompaction,
+      })
+
+    const { getBreakerTripState, clearBreakerTrippedState } = await import(
+      './compactWarningState.js'
+    )
+    const sessionId = getSessionId()
+    let breakerStateCleaned = false
+    try {
+      // Baseline: main session's breaker is NOT tripped.
+      clearBreakerTrippedState(sessionId)
+      expect(getBreakerTripState(sessionId).tripped).toBe(false)
+
+      // Drive consecutive subagent failures to cross the breaker
+      // threshold. Each call returns the updated tracking, which the
+      // query loop would feed into the next call.
+      const messages = overThresholdMessages()
+      let tracking: {
+        compacted: boolean
+        turnCounter: number
+        turnId: string
+        consecutiveFailures?: number
+      } = { compacted: false, turnCounter: 0, turnId: 'turn' }
+      let lastResult: Awaited<ReturnType<typeof autoCompactIfNeeded>> | undefined
+      for (let i = 0; i < MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES; i++) {
+        lastResult = await autoCompactIfNeeded(
+          messages,
+          toolUseContext(),
+          cacheSafeParams(messages),
+          'agent:worker',
+          tracking,
+        )
+        tracking = { ...tracking, consecutiveFailures: lastResult.consecutiveFailures }
+      }
+      // The last call should have crossed the threshold and tripped.
+      expect(lastResult?.circuitBreakerTripped).toBe(true)
+
+      // Main session's breaker must remain un-tripped. A subagent
+      // failure is not a main-thread outage.
+      expect(getBreakerTripState(sessionId).tripped).toBe(false)
+    } finally {
+      clearBreakerTrippedState(sessionId)
+      breakerStateCleaned = true
+    }
+    expect(breakerStateCleaned).toBe(true)
+  })
+
+  test('a main-thread success still clears a tripped breaker (regression guard)', async () => {
+    // Without this case, the new gate could silently break the
+    // main-thread recovery path. The fix must preserve the original
+    // behavior for repl_main_thread / sdk sources.
+    const compactConversation = mock(async () => compactResult())
+    const trySessionMemoryCompaction = mock(async () => null)
+    const { autoCompactIfNeeded } = await importAutoCompact({
+      compactConversation,
+      trySessionMemoryCompaction,
+    })
+
+    const { recordBreakerTripped, getBreakerTripState, clearBreakerTrippedState } =
+      await import('./compactWarningState.js')
+    const sessionId = getSessionId()
+    let breakerStateCleaned = false
+    try {
+      recordBreakerTripped(sessionId, { failureCount: 3, trippedAtMs: Date.now() - 30_000 })
+      expect(getBreakerTripState(sessionId).tripped).toBe(true)
+
+      const messages = overThresholdMessages()
+      const result = await autoCompactIfNeeded(
+        messages,
+        toolUseContext(),
+        cacheSafeParams(messages),
+        'repl_main_thread',
+        { compacted: false, turnCounter: 0, turnId: 'turn' },
+      )
+      expect(result.wasCompacted).toBe(true)
+
+      // Main-thread success must clear the breaker — that's the
+      // recovery signal the REPL/SDK reads.
+      expect(getBreakerTripState(sessionId).tripped).toBe(false)
+    } finally {
+      clearBreakerTrippedState(sessionId)
+      breakerStateCleaned = true
+    }
+    expect(breakerStateCleaned).toBe(true)
   })
 })
