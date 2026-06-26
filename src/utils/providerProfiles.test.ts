@@ -1124,6 +1124,207 @@ describe('getProviderProfiles', () => {
   })
 })
 
+describe('clearActiveProviderProfile', () => {
+  test('returns undefined active profile while preserving saved profiles (#1426)', async () => {
+    const {
+      getActiveProviderProfile,
+      clearActiveProviderProfile,
+      getProviderProfiles,
+      ANTHROPIC_DEFAULT_PROFILE_ID,
+    } = await importFreshProviderProfileModules()
+
+    saveMockGlobalConfig(current => ({
+      ...current,
+      providerProfiles: [
+        buildProfile({ id: 'saved_deepseek', name: 'DeepSeek' }),
+      ],
+      activeProviderProfileId: 'saved_deepseek',
+    }))
+
+    expect(getActiveProviderProfile()?.id).toBe('saved_deepseek')
+
+    const hadActive = clearActiveProviderProfile()
+
+    expect(hadActive).toBe(true)
+    expect(mockConfigState.activeProviderProfileId).toBe(
+      ANTHROPIC_DEFAULT_PROFILE_ID,
+    )
+    // Falls back to Anthropic, NOT to profiles[0].
+    expect(getActiveProviderProfile()).toBeUndefined()
+    // Saved profiles remain for later re-selection.
+    expect(getProviderProfiles()).toHaveLength(1)
+  })
+
+  test('clears managed provider env from the current session', async () => {
+    const { clearActiveProviderProfile } =
+      await importFreshProviderProfileModules()
+
+    process.env.CLAUDE_CODE_PROVIDER_PROFILE_ENV_APPLIED = '1'
+    process.env.CLAUDE_CODE_PROVIDER_PROFILE_ENV_APPLIED_ID = 'saved_deepseek'
+    // Managed provider env that a third-party profile would have applied.
+    process.env.CLAUDE_CODE_USE_OPENAI = '1'
+    process.env.OPENAI_BASE_URL = 'https://api.deepseek.com'
+    process.env.OPENAI_API_KEY = 'sk-test'
+
+    saveMockGlobalConfig(current => ({
+      ...current,
+      providerProfiles: [buildProfile({ id: 'saved_deepseek' })],
+      activeProviderProfileId: 'saved_deepseek',
+    }))
+
+    clearActiveProviderProfile()
+
+    expect(
+      process.env.CLAUDE_CODE_PROVIDER_PROFILE_ENV_APPLIED,
+    ).toBeUndefined()
+    expect(
+      process.env.CLAUDE_CODE_PROVIDER_PROFILE_ENV_APPLIED_ID,
+    ).toBeUndefined()
+    // The managed provider env itself must be gone too, otherwise the switch
+    // back to Anthropic would not take effect for the current session.
+    expect(process.env.CLAUDE_CODE_USE_OPENAI).toBeUndefined()
+    expect(process.env.OPENAI_BASE_URL).toBeUndefined()
+    expect(process.env.OPENAI_API_KEY).toBeUndefined()
+  })
+})
+
+describe('Anthropic sentinel survives profile management (#1426)', () => {
+  test('addProviderProfile with makeActive:false keeps the Anthropic sentinel active', async () => {
+    const {
+      addProviderProfile,
+      getActiveProviderProfile,
+      ANTHROPIC_DEFAULT_PROFILE_ID,
+    } = await importFreshProviderProfileModules()
+
+    saveMockGlobalConfig(current => ({
+      ...current,
+      providerProfiles: [buildProfile({ id: 'saved_one', name: 'Saved One' })],
+      activeProviderProfileId: ANTHROPIC_DEFAULT_PROFILE_ID,
+    }))
+
+    addProviderProfile(
+      {
+        provider: 'openai',
+        name: 'Saved Two',
+        baseUrl: 'https://api.openai.com/v1',
+        model: 'gpt-4o',
+      },
+      { makeActive: false },
+    )
+
+    expect(mockConfigState.activeProviderProfileId).toBe(
+      ANTHROPIC_DEFAULT_PROFILE_ID,
+    )
+    expect(getActiveProviderProfile()).toBeUndefined()
+  })
+
+  test('addProviderProfile with makeActive:false keeps the implicit first profile active when no active id is set', async () => {
+    const { addProviderProfile, getActiveProviderProfile } =
+      await importFreshProviderProfileModules()
+
+    // activeProviderProfileId unset, but a saved profile exists. getActiveProviderProfile
+    // implicitly resolves this to the first profile, so adding another with
+    // makeActive:false must not silently promote the new one.
+    saveMockGlobalConfig(current => ({
+      ...current,
+      providerProfiles: [buildProfile({ id: 'saved_one', name: 'Saved One' })],
+      activeProviderProfileId: undefined,
+    }))
+
+    addProviderProfile(
+      {
+        provider: 'openai',
+        name: 'Saved Two',
+        baseUrl: 'https://api.openai.com/v1',
+        model: 'gpt-4o',
+      },
+      { makeActive: false },
+    )
+
+    expect(getActiveProviderProfile()?.id).toBe('saved_one')
+  })
+
+  test('addProviderProfile with makeActive:false keeps the resolved first profile active when the active id is stale', async () => {
+    const { addProviderProfile, getActiveProviderProfile } =
+      await importFreshProviderProfileModules()
+
+    // activeProviderProfileId points at a profile that no longer exists.
+    // getActiveProviderProfile resolves a stale id to the first profile, so
+    // adding another with makeActive:false must keep that first profile active
+    // rather than promoting the new one (#1426).
+    saveMockGlobalConfig(current => ({
+      ...current,
+      providerProfiles: [buildProfile({ id: 'saved_one', name: 'Saved One' })],
+      activeProviderProfileId: 'deleted_profile_id',
+    }))
+
+    addProviderProfile(
+      {
+        provider: 'openai',
+        name: 'Saved Two',
+        baseUrl: 'https://api.openai.com/v1',
+        model: 'gpt-4o',
+      },
+      { makeActive: false },
+    )
+
+    expect(getActiveProviderProfile()?.id).toBe('saved_one')
+  })
+
+  test('updateProviderProfile of a non-active profile keeps the Anthropic sentinel active', async () => {
+    const {
+      updateProviderProfile,
+      getActiveProviderProfile,
+      ANTHROPIC_DEFAULT_PROFILE_ID,
+    } = await importFreshProviderProfileModules()
+
+    saveMockGlobalConfig(current => ({
+      ...current,
+      providerProfiles: [buildProfile({ id: 'saved_one', name: 'Saved One' })],
+      activeProviderProfileId: ANTHROPIC_DEFAULT_PROFILE_ID,
+    }))
+
+    updateProviderProfile('saved_one', {
+      provider: 'openai',
+      name: 'Saved One Renamed',
+      baseUrl: 'https://api.openai.com/v1',
+      model: 'gpt-4o',
+    })
+
+    expect(mockConfigState.activeProviderProfileId).toBe(
+      ANTHROPIC_DEFAULT_PROFILE_ID,
+    )
+    expect(getActiveProviderProfile()).toBeUndefined()
+  })
+
+  test('deleteProviderProfile of an inactive profile keeps the Anthropic sentinel active', async () => {
+    const {
+      deleteProviderProfile,
+      getActiveProviderProfile,
+      getProviderProfiles,
+      ANTHROPIC_DEFAULT_PROFILE_ID,
+    } = await importFreshProviderProfileModules()
+
+    saveMockGlobalConfig(current => ({
+      ...current,
+      providerProfiles: [
+        buildProfile({ id: 'saved_one', name: 'Saved One' }),
+        buildProfile({ id: 'saved_two', name: 'Saved Two' }),
+      ],
+      activeProviderProfileId: ANTHROPIC_DEFAULT_PROFILE_ID,
+    }))
+
+    const result = deleteProviderProfile('saved_one')
+
+    expect(result.removed).toBe(true)
+    expect(mockConfigState.activeProviderProfileId).toBe(
+      ANTHROPIC_DEFAULT_PROFILE_ID,
+    )
+    expect(getActiveProviderProfile()).toBeUndefined()
+    expect(getProviderProfiles()).toHaveLength(1)
+  })
+})
+
 describe('applyActiveProviderProfileFromConfig', () => {
   test('does not override explicit startup provider selection', async () => {
     const { applyActiveProviderProfileFromConfig } =
