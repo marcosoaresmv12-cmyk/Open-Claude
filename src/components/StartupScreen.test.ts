@@ -38,6 +38,7 @@ const ENV_KEYS = [
   'CI',
   'CLAUDE_CODE_USE_OPENAI',
   'CLAUDE_CODE_USE_GEMINI',
+  'CLAUDE_CODE_USE_GEMINI_VERTEX',
   'CLAUDE_CODE_USE_GITHUB',
   'CLAUDE_CODE_USE_BEDROCK',
   'CLAUDE_CODE_USE_VERTEX',
@@ -46,6 +47,15 @@ const ENV_KEYS = [
   'OPENAI_API_KEY',
   'OPENAI_MODEL',
   'GEMINI_MODEL',
+  'GEMINI_VERTEX_MODEL',
+  'GEMINI_VERTEX_PROJECT',
+  'GEMINI_VERTEX_LOCATION',
+  'GEMINI_VERTEX_AUTH_MODE',
+  'GEMINI_ACCESS_TOKEN',
+  'GOOGLE_CLOUD_PROJECT',
+  'GCLOUD_PROJECT',
+  'GOOGLE_PROJECT_ID',
+  'GOOGLE_APPLICATION_CREDENTIALS',
   'MISTRAL_MODEL',
   'ANTHROPIC_MODEL',
   'CLAUDE_MODEL',
@@ -350,5 +360,110 @@ describe('detectProvider — modelOverride from --model flag', () => {
     const result = detectProvider()
     expect(result.name).toBe('Anthropic')
     expect(result.model).toContain('sonnet')
+  })
+})
+
+describe('detectProvider — Gemini Vertex endpoint reflects the runtime project contract', () => {
+  test('shows the full /projects/<project>/locations/<location> endpoint when a project resolves', () => {
+    process.env.CLAUDE_CODE_USE_GEMINI_VERTEX = '1'
+    process.env.GEMINI_VERTEX_PROJECT = 'my-project'
+    process.env.GEMINI_VERTEX_LOCATION = 'europe-west4'
+
+    const result = detectProvider()
+    expect(result.name).toBe('Gemini Vertex')
+    expect(result.baseUrl).toBe(
+      'https://aiplatform.googleapis.com/v1/projects/my-project/locations/europe-west4',
+    )
+  })
+
+  test('surfaces a project-required state instead of a project-less endpoint', () => {
+    process.env.CLAUDE_CODE_USE_GEMINI_VERTEX = '1'
+    // no project env set — the native client would throw, so the startup
+    // display must not imply a callable project-less endpoint.
+    const result = detectProvider()
+    expect(result.name).toBe('Gemini Vertex')
+    expect(result.baseUrl).toContain('/projects/')
+    expect(result.baseUrl).toContain('GEMINI_VERTEX_PROJECT')
+  })
+
+  test('shows a neutral placeholder for ADC setups that derive the project at runtime', () => {
+    process.env.CLAUDE_CODE_USE_GEMINI_VERTEX = '1'
+    // ADC credential present, no explicit project: getAnthropicClient resolves
+    // the project from credential.projectId at runtime, so the display must not
+    // imperatively demand GEMINI_VERTEX_PROJECT.
+    process.env.GOOGLE_APPLICATION_CREDENTIALS = '/tmp/adc.json'
+
+    const result = detectProvider()
+    expect(result.name).toBe('Gemini Vertex')
+    expect(result.baseUrl).toContain('ADC-resolved project')
+    expect(result.baseUrl).not.toContain('GEMINI_VERTEX_PROJECT')
+  })
+
+  test('keeps the project-required hint when a token coexists with a credentials file', () => {
+    process.env.CLAUDE_CODE_USE_GEMINI_VERTEX = '1'
+    // A GEMINI_ACCESS_TOKEN makes the effective mode access-token even though
+    // GOOGLE_APPLICATION_CREDENTIALS is set, so the runtime needs an explicit
+    // project — keep the actionable hint, not the ADC placeholder.
+    process.env.GEMINI_ACCESS_TOKEN = 'ya29.token'
+    process.env.GOOGLE_APPLICATION_CREDENTIALS = '/tmp/adc.json'
+
+    const result = detectProvider()
+    expect(result.name).toBe('Gemini Vertex')
+    expect(result.baseUrl).toContain('GEMINI_VERTEX_PROJECT')
+    expect(result.baseUrl).not.toContain('ADC-resolved project')
+  })
+
+  test('detects Vertex for isEnvTruthy flag values (yes/on), not just 1/true', () => {
+    process.env.CLAUDE_CODE_USE_GEMINI_VERTEX = 'yes'
+    process.env.GEMINI_VERTEX_PROJECT = 'my-project'
+
+    const result = detectProvider()
+    expect(result.name).toBe('Gemini Vertex')
+    expect(result.baseUrl).toContain('/projects/my-project/')
+  })
+
+  test('resolves the project from a fallback alias (GOOGLE_CLOUD_PROJECT) when GEMINI_VERTEX_PROJECT is unset', () => {
+    process.env.CLAUDE_CODE_USE_GEMINI_VERTEX = '1'
+    // Only the alias is set; getGeminiVertexProjectId() must resolve it so the
+    // endpoint matches the runtime/provider contract for alias projects.
+    process.env.GOOGLE_CLOUD_PROJECT = 'alias-project'
+
+    const result = detectProvider()
+    expect(result.baseUrl).toBe(
+      'https://aiplatform.googleapis.com/v1/projects/alias-project/locations/global',
+    )
+  })
+
+  test('detects Vertex from a saved active profile with no env flag (profile-only)', () => {
+    // No CLAUDE_CODE_USE_GEMINI_VERTEX: routing comes purely from the saved
+    // active profile, exactly like getAnthropicClient. The profile's project
+    // (stored in baseUrl) and model must drive the startup display instead of
+    // falling through to the default Anthropic/OpenAI branch.
+    // Snapshot an immutable clone so the finally block fully resets the config
+    // instead of restoring a reference that saveGlobalConfig may have mutated.
+    const restore = structuredClone(getGlobalConfig())
+    saveGlobalConfig(current => ({
+      ...current,
+      providerProfiles: [
+        {
+          id: 'saved_vertex',
+          name: 'Saved Vertex',
+          provider: 'gemini-vertex',
+          baseUrl: 'saved-proj',
+          model: 'gemini-2.5-pro',
+        },
+      ],
+      activeProviderProfileId: 'saved_vertex',
+    }))
+    try {
+      const result = detectProvider()
+      expect(result.name).toBe('Gemini Vertex')
+      expect(result.model).toBe('gemini-2.5-pro')
+      expect(result.baseUrl).toBe(
+        'https://aiplatform.googleapis.com/v1/projects/saved-proj/locations/global',
+      )
+    } finally {
+      saveGlobalConfig(() => restore)
+    }
   })
 })
