@@ -6,10 +6,37 @@ import {
   getRouteDefaultBaseUrl,
   getRouteDefaultModel,
   getRouteProviderTypeLabel,
+  isCloudflareBaseUrl,
   resolveActiveRouteIdFromEnv,
   resolveRouteCredentialValue,
   resolveRouteIdFromBaseUrl,
 } from './routeMetadata.js'
+
+test('isCloudflareBaseUrl matches Workers AI host but not the shared AI Gateway', () => {
+  // Workers AI lives on api.cloudflare.com.
+  expect(
+    isCloudflareBaseUrl(
+      'https://api.cloudflare.com/client/v4/accounts/abc123/ai/v1',
+    ),
+  ).toBe(true)
+  // The shared AI Gateway host proxies arbitrary providers (OpenAI, Anthropic),
+  // so a profile pointed there must NOT be treated as Cloudflare-credentialed.
+  expect(
+    isCloudflareBaseUrl(
+      'https://gateway.ai.cloudflare.com/v1/acct/gw/openai',
+    ),
+  ).toBe(false)
+  expect(
+    isCloudflareBaseUrl(
+      'https://gateway.ai.cloudflare.com/v1/acct/gw/anthropic',
+    ),
+  ).toBe(false)
+  // Lookalike host must not match.
+  expect(isCloudflareBaseUrl('https://api.cloudflare.com.evil.test/v1')).toBe(
+    false,
+  )
+  expect(isCloudflareBaseUrl(undefined)).toBe(false)
+})
 
 test('getRouteProviderTypeLabel uses descriptor transport kinds for provider labels', () => {
   expect(getRouteProviderTypeLabel('anthropic')).toBe('Anthropic native API')
@@ -154,6 +181,30 @@ test('Venice route metadata uses official OpenAI-compatible defaults', () => {
   expect(getRouteDefaultModel('venice')).toBe('venice-uncensored')
   expect(resolveRouteIdFromBaseUrl('https://api.venice.ai/api/v1')).toBe('venice')
   expect(resolveRouteIdFromBaseUrl('https://api.venice.ai/api/v1/chat/completions')).toBe('venice')
+})
+
+test('Cloudflare Workers AI route only matches api.cloudflare.com, not the shared AI Gateway host (#1100)', () => {
+  // api.cloudflare.com is the Workers AI host — direct match is fine.
+  expect(
+    resolveRouteIdFromBaseUrl(
+      'https://api.cloudflare.com/client/v4/accounts/acc-123/ai/v1',
+    ),
+  ).toBe('cloudflare')
+  // gateway.ai.cloudflare.com is the shared host for all AI Gateway routes
+  // (Workers AI, Anthropic, OpenAI, etc.). Matching here would apply
+  // Workers-AI runtime metadata + credential precedence to other providers'
+  // Gateway URLs, so the route MUST NOT claim it. Falls back to custom/
+  // OpenAI-compatible (null) per resolveRouteIdFromBaseUrl semantics.
+  expect(
+    resolveRouteIdFromBaseUrl(
+      'https://gateway.ai.cloudflare.com/v1/acc-123/my-gw/anthropic',
+    ),
+  ).toBe(null)
+  expect(
+    resolveRouteIdFromBaseUrl(
+      'https://gateway.ai.cloudflare.com/v1/acc-123/my-gw/openai',
+    ),
+  ).toBe(null)
 })
 
 test('Xiaomi MiMo route metadata uses official OpenAI-compatible defaults', () => {

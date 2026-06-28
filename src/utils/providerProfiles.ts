@@ -46,6 +46,7 @@ import {
   type ProviderPreset,
 } from '../integrations/index.js'
 import {
+  isCloudflareBaseUrl,
   isFireworksBaseUrl,
   isNearaiBaseUrl,
   isXaiBaseUrl,
@@ -703,6 +704,10 @@ function isProcessEnvAlignedWithProfile(
     (isFireworksBaseUrl(profile.baseUrl)
       ? !includeApiKey ||
         sameOptionalEnvValue(processEnv.FIREWORKS_API_KEY, profile.apiKey)
+      : true) &&
+    (isCloudflareBaseUrl(profile.baseUrl)
+      ? !includeApiKey ||
+        sameOptionalEnvValue(processEnv.CLOUDFLARE_API_TOKEN, profile.apiKey)
       : true)
   )
 }
@@ -858,6 +863,15 @@ export function applyProviderProfileToProcessEnv(
       }
       if (route.routeId === 'fireworks' || isFireworksBaseUrl(profile.baseUrl)) {
         openAIProfileEnv.FIREWORKS_API_KEY = profile.apiKey
+      }
+      // Gate on the base URL host alone, not the saved route id. A cloudflare
+      // profile retargeted to the shared gateway.ai.cloudflare.com AI Gateway
+      // host keeps routeId === 'cloudflare', so mirroring CLOUDFLARE_API_TOKEN
+      // on the route id would leak the token to a shared-gateway profile. The
+      // sibling sites (isProcessEnvAlignedWithProfile, buildOpenAICompatibleStartupEnv)
+      // already key on isCloudflareBaseUrl only.
+      if (isCloudflareBaseUrl(profile.baseUrl)) {
+        openAIProfileEnv.CLOUDFLARE_API_TOKEN = profile.apiKey
       }
     }
     if (route.gatewayId === 'nvidia-nim') {
@@ -1124,6 +1138,13 @@ function buildOpenAICompatibleStartupEnv(
       if (isFireworksBaseUrl(activeProfile.baseUrl)) {
         strictEnv.FIREWORKS_API_KEY = activeProfile.apiKey
       }
+      // Cloudflare's transport reads the dedicated CLOUDFLARE_API_TOKEN for
+      // host-based re-detection; mirror it like nearai/fireworks so a keyed
+      // Cloudflare profile's persisted startup env stays consistent and
+      // re-detects correctly after relaunch.
+      if (isCloudflareBaseUrl(activeProfile.baseUrl)) {
+        strictEnv.CLOUDFLARE_API_TOKEN = activeProfile.apiKey
+      }
       return applySupportedProfileCustomHeaders(activeProfile, strictEnv)
     }
   }
@@ -1169,6 +1190,9 @@ function buildOpenAICompatibleStartupEnv(
     }
     if (isFireworksBaseUrl(activeProfile.baseUrl)) {
       env.FIREWORKS_API_KEY = activeProfile.apiKey
+    }
+    if (isCloudflareBaseUrl(activeProfile.baseUrl)) {
+      env.CLOUDFLARE_API_TOKEN = activeProfile.apiKey
     }
   } else {
     delete env.OPENAI_API_KEY

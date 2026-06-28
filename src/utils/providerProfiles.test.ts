@@ -66,6 +66,7 @@ const RESTORED_KEYS = [
   'MIMO_API_KEY',
   'ATLAS_CLOUD_API_KEY',
   'HICAP_API_KEY',
+  'CLOUDFLARE_API_TOKEN',
   'CLAUDE_CODE_OPENAI_CONTEXT_WINDOWS',
 ] as const
 
@@ -253,6 +254,19 @@ function buildAtlasCloudProfile(overrides: Partial<ProviderProfile> = {}): Provi
     baseUrl: 'https://api.atlascloud.ai/v1',
     model: 'deepseek-ai/deepseek-v4-pro',
     apiKey: 'atlas-test-key',
+    ...overrides,
+  })
+}
+
+function buildCloudflareProfile(overrides: Partial<ProviderProfile> = {}): ProviderProfile {
+  return buildProfile({
+    provider: 'cloudflare',
+    name: 'Cloudflare Workers AI',
+    // Account-scoped URL — users substitute `<ACCOUNT_ID>` for their account.
+    // Tests use a literal id so host-matching for the descriptor is exercised.
+    baseUrl: 'https://api.cloudflare.com/client/v4/accounts/abc123/ai/v1',
+    model: '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
+    apiKey: 'cloudflare-test-token',
     ...overrides,
   })
 }
@@ -747,6 +761,52 @@ describe('applyProviderProfileToProcessEnv', () => {
     expect(process.env.OPENAI_API_KEY).toBe('atlas-test-key')
     expect(process.env.ATLAS_CLOUD_API_KEY).toBe('atlas-test-key')
     expect(getFreshAPIProvider()).toBe('openai')
+  })
+
+  test('cloudflare profile applies OpenAI-compatible env with CLOUDFLARE_API_TOKEN mirror', async () => {
+    // Account-scoped URL: a real user has substituted `<ACCOUNT_ID>` for their
+    // Cloudflare account id. The env-build path should mirror the api key into
+    // `CLOUDFLARE_API_TOKEN` so the descriptor's host-based route detection
+    // picks the cloudflare preset back up on the next reload.
+    const { applyProviderProfileToProcessEnv } =
+      await importFreshProviderProfileModules()
+    process.env.CLAUDE_CODE_USE_GEMINI = '1'
+
+    applyProviderProfileToProcessEnv(buildCloudflareProfile())
+    const { getAPIProvider: getFreshAPIProvider } =
+      await importFreshProvidersModule()
+
+    expect(process.env.CLAUDE_CODE_USE_GEMINI).toBeUndefined()
+    expect(String(process.env.CLAUDE_CODE_USE_OPENAI)).toBe('1')
+    expect(process.env.OPENAI_BASE_URL).toBe(
+      'https://api.cloudflare.com/client/v4/accounts/abc123/ai/v1',
+    )
+    expect(process.env.OPENAI_MODEL).toBe(
+      '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
+    )
+    expect(process.env.OPENAI_API_KEY).toBe('cloudflare-test-token')
+    expect(process.env.CLOUDFLARE_API_TOKEN).toBe('cloudflare-test-token')
+    expect(getFreshAPIProvider()).toBe('openai')
+  })
+
+  test('cloudflare profile retargeted to the shared AI Gateway host does not mirror CLOUDFLARE_API_TOKEN', async () => {
+    // gateway.ai.cloudflare.com is a shared AI Gateway host that fronts other
+    // providers (openai/anthropic/...). A cloudflare profile keeps
+    // routeId === 'cloudflare', but the token must NOT be mirrored when the
+    // base URL is the shared gateway, otherwise the profile stays tied to the
+    // cloudflare route through the descriptor's host-based detection.
+    const { applyProviderProfileToProcessEnv } =
+      await importFreshProviderProfileModules()
+
+    applyProviderProfileToProcessEnv(
+      buildCloudflareProfile({
+        baseUrl:
+          'https://gateway.ai.cloudflare.com/v1/abc123/my-gateway/openai',
+      }),
+    )
+
+    expect(process.env.CLOUDFLARE_API_TOKEN).toBeUndefined()
+    expect(process.env.OPENAI_API_KEY).toBe('cloudflare-test-token')
   })
 
   test('xiaomi mimo profile normalizes stale docs endpoint to resolving API host', async () => {
@@ -2195,6 +2255,48 @@ describe('setActiveProviderProfile', () => {
         OPENAI_MODEL: 'accounts/fireworks/models/deepseek-v3',
         OPENAI_API_KEY: 'fireworks-test-key',
         FIREWORKS_API_KEY: 'fireworks-test-key',
+      })
+    } finally {
+      process.chdir(originalCwd)
+      rmSync(tempDir, { recursive: true, force: true })
+      rmSync(configDir, { recursive: true, force: true })
+    }
+  })
+
+  test('persists Cloudflare profiles with CLOUDFLARE_API_TOKEN in the strict startup env', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'openclaude-provider-'))
+    const configDir = mkdtempSync(join(tmpdir(), 'openclaude-provider-config-'))
+    process.chdir(tempDir)
+    process.env.CLAUDE_CONFIG_DIR = configDir
+
+    try {
+      const { setActiveProviderProfile } =
+        await importFreshProviderProfileModules()
+      const cloudflareProfile = buildCloudflareProfile({ id: 'cloudflare_prof' })
+
+      saveMockGlobalConfig(current => ({
+        ...current,
+        providerProfiles: [cloudflareProfile],
+      }))
+
+      const result = setActiveProviderProfile('cloudflare_prof', {
+        configDir,
+      })
+      const persisted = JSON.parse(
+        readFileSync(join(configDir, '.openclaude-profile.json'), 'utf8'),
+      )
+
+      expect(result?.id).toBe('cloudflare_prof')
+      expect(persisted.profile).toBe('openai')
+      // The strict startup-env branch (keyed profile) must mirror the dedicated
+      // token, otherwise a relaunched Cloudflare profile persists an env that
+      // omits CLOUDFLARE_API_TOKEN and re-detects inconsistently.
+      expect(persisted.env).toEqual({
+        OPENAI_BASE_URL:
+          'https://api.cloudflare.com/client/v4/accounts/abc123/ai/v1',
+        OPENAI_MODEL: '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
+        OPENAI_API_KEY: 'cloudflare-test-token',
+        CLOUDFLARE_API_TOKEN: 'cloudflare-test-token',
       })
     } finally {
       process.chdir(originalCwd)

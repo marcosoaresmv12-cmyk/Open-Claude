@@ -189,9 +189,26 @@ function shouldReplaceStaleKnownBaseUrl(provider: string): boolean {
   )
 }
 
+// Descriptor defaults can carry an unresolved `<...>` placeholder that the user
+// must replace before the endpoint works — e.g. Cloudflare Workers AI's
+// `https://api.cloudflare.com/client/v4/accounts/<ACCOUNT_ID>/ai/v1`. Seeding it
+// verbatim would leave the shortcut "configured" with an endpoint that cannot
+// serve a single request.
+function isPlaceholderBaseUrl(baseUrl: string): boolean {
+  return /<[^>]+>/.test(baseUrl)
+}
+
 function applyOpenAIBaseUrlDefault(provider: string, baseUrl?: string): void {
   const normalizedBaseUrl = baseUrl?.trim()
   if (!normalizedBaseUrl) {
+    return
+  }
+
+  // Never seed an unresolved placeholder endpoint. The user must supply a real
+  // base URL (via `OPENAI_BASE_URL` or the `/provider` baseUrl edit) first; the
+  // `/provider` wizard treats such defaults as requiring explicit setup, and
+  // the CLI shortcut should not silently install a broken endpoint.
+  if (isPlaceholderBaseUrl(normalizedBaseUrl)) {
     return
   }
 
@@ -301,7 +318,10 @@ export function applyProviderFlag(
                       opengatewayApiKey.length > 0 &&
                       process.env.OPENAI_API_KEY === opengatewayApiKey
                     ? 'gitlawb-opengateway'
-                    : null
+                    : process.env.OPENAI_API_KEY !== undefined &&
+                        process.env.OPENAI_API_KEY === process.env.CLOUDFLARE_API_TOKEN
+                      ? 'cloudflare'
+                      : null
 
   delete process.env.CLAUDE_CODE_USE_OPENAI
   delete process.env.CLAUDE_CODE_USE_GEMINI
@@ -501,6 +521,27 @@ export function applyProviderFlag(
       if (model) process.env.OPENAI_MODEL = model
       if (process.env.FIREWORKS_API_KEY) {
         process.env.OPENAI_API_KEY = process.env.FIREWORKS_API_KEY
+      } else {
+        delete process.env.OPENAI_API_KEY
+      }
+      break
+
+    case 'cloudflare':
+      process.env.CLAUDE_CODE_USE_OPENAI = '1'
+      // applyOpenAIBaseUrlDefault skips unresolved `<...>` placeholder
+      // endpoints (the Cloudflare default carries `<ACCOUNT_ID>`), so the
+      // user must export a real account-scoped base URL.
+      applyOpenAIBaseUrlDefault(provider, defaultBaseUrl)
+      if (defaultModel) {
+        process.env.OPENAI_MODEL ??= defaultModel
+      }
+      if (model) process.env.OPENAI_MODEL = model
+      // The Cloudflare transport reads the generic OpenAI-compatible auth
+      // header, so mirror CLOUDFLARE_API_TOKEN into OPENAI_API_KEY the same
+      // way nearai/fireworks mirror their dedicated keys. Without this a user
+      // who only sets CLOUDFLARE_API_TOKEN sends an unauthenticated request.
+      if (process.env.CLOUDFLARE_API_TOKEN) {
+        process.env.OPENAI_API_KEY = process.env.CLOUDFLARE_API_TOKEN
       } else {
         delete process.env.OPENAI_API_KEY
       }
