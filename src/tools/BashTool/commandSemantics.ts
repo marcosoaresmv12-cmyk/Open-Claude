@@ -190,6 +190,12 @@ const WRAPPER_VALUE_FLAGS: Set<string> = new Set([
   '--from',
   '--with',
   '--spec',
+  // uv/uvx and pipx runner options that take a value: e.g.
+  // `uvx --python 3.12 ruff`, `uvx --env-file .env ruff`,
+  // `uvx --cache-dir /tmp ruff`, `pipx run --python 3.12 ruff`.
+  '--python',
+  '--env-file',
+  '--cache-dir',
 ])
 
 /**
@@ -220,6 +226,21 @@ function normalizeToken(token: string): string {
   return unquoted.split('/').pop() || unquoted
 }
 
+// `env` options that consume the FOLLOWING token as their value, so the value
+// is not mistaken for the command being run (e.g. `env -u FOO ruff` — FOO is
+// the var to unset, not the command). `-S`/`--split-string` and `-C`/`--chdir`
+// are GNU coreutils extensions; `-P` overrides the PATH used to find the
+// program. `-u`/`--unset` is POSIX.
+const ENV_VALUE_FLAGS: Set<string> = new Set([
+  '-u',
+  '--unset',
+  '-C',
+  '--chdir',
+  '-S',
+  '--split-string',
+  '-P',
+])
+
 function unwrapBaseCommand(tokens: string[]): string {
   // Normalize every token up front so wrappers and the underlying tool are both
   // matched whether invoked bare or by path (e.g. ./node_modules/.bin/eslint).
@@ -229,6 +250,49 @@ function unwrapBaseCommand(tokens: string[]): string {
     const token = normalized[i]
     if (token === undefined) {
       break
+    }
+
+    // Leading `VAR=value` environment-assignment prefixes, e.g.
+    // `PYTHONPATH=. pytest`, `CI=1 eslint src/`. The shell strips these before
+    // exec'ing the command, so the real command is the first non-assignment
+    // token. Match `NAME=` where NAME is a valid shell identifier so we don't
+    // eat the tool's own `key=value` style argument (those come after the
+    // command, never before it).
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(token)) {
+      i += 1
+      continue
+    }
+
+    // The `env` utility, e.g. `env RUFF_CACHE_DIR=. ruff check .` or
+    // `env -u FOO BAR=1 ruff`. Skip `env` itself, then skip its own options and
+    // any inline `VAR=value` assignments until the real command token. Value-
+    // taking options (`-u FOO`, `-C dir`, `-S str`, `-P path`) consume the next
+    // token too; boolean ones (`-i`/`--ignore-environment`) and `--` do not.
+    if (token === 'env') {
+      i += 1
+      while (i < normalized.length) {
+        const next = normalized[i]
+        if (next === undefined) {
+          break
+        }
+        if (next === '--') {
+          // End-of-options marker: the command follows immediately.
+          i += 1
+          break
+        }
+        if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(next)) {
+          // Inline assignment passed to env, e.g. `env BAR=1 ruff`.
+          i += 1
+          continue
+        }
+        if (next.startsWith('-')) {
+          i += ENV_VALUE_FLAGS.has(next) ? 2 : 1
+          continue
+        }
+        // First non-option, non-assignment token = the command env will run.
+        break
+      }
+      continue
     }
 
     // `python -m pytest`, `python3 -m pytest`, `py -m pytest`

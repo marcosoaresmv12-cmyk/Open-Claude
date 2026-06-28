@@ -351,6 +351,84 @@ describe('interpretCommandResult', () => {
       const result = interpretCommandResult('pipx run --spec ruff ruff check .', 1, 'F401', '')
       expect(result.isError).toBe(false)
     })
+
+    test('uvx --python 3.12 ruff skips the value-taking flag (exit 1 = violations, not error)', () => {
+      const result = interpretCommandResult('uvx --python 3.12 ruff check .', 1, 'F401', '')
+      expect(result.isError).toBe(false)
+    })
+
+    test('uvx --env-file .env ruff skips the value-taking flag (exit 1 = violations, not error)', () => {
+      const result = interpretCommandResult('uvx --env-file .env ruff check .', 1, 'F401', '')
+      expect(result.isError).toBe(false)
+    })
+
+    test('uvx --cache-dir /tmp ruff skips the value-taking flag (exit 1 = violations, not error)', () => {
+      const result = interpretCommandResult('uvx --cache-dir /tmp ruff check .', 1, 'F401', '')
+      expect(result.isError).toBe(false)
+    })
+
+    test('pipx run --python 3.12 ruff skips the value-taking flag (exit 1 = violations, not error)', () => {
+      const result = interpretCommandResult('pipx run --python 3.12 ruff check .', 1, 'F401', '')
+      expect(result.isError).toBe(false)
+    })
+  })
+
+  // --- leading env-var prefixes and the `env` utility (#1436) ---
+  describe('environment-variable prefixes and the env utility', () => {
+    test('PYTHONPATH=. pytest exit 1 = failing tests reported (not error)', () => {
+      const result = interpretCommandResult('PYTHONPATH=. pytest tests/', 1, '1 failed', '')
+      expect(result.isError).toBe(false)
+    })
+
+    test('CI=1 eslint src/ exit 1 = violations reported (not error)', () => {
+      const result = interpretCommandResult('CI=1 eslint src/', 1, 'error  no-unused-vars', '')
+      expect(result.isError).toBe(false)
+    })
+
+    test('multiple assignments FOO=a BAR=b ruff exit 1 = violations (not error)', () => {
+      const result = interpretCommandResult('FOO=a BAR=b ruff check .', 1, 'F401', '')
+      expect(result.isError).toBe(false)
+    })
+
+    test('env RUFF_CACHE_DIR=. ruff check . exit 1 = violations (not error)', () => {
+      const result = interpretCommandResult('env RUFF_CACHE_DIR=. ruff check .', 1, 'F401', '')
+      expect(result.isError).toBe(false)
+    })
+
+    test('env -u FOO BAR=1 ruff exit 1 = violations (not error)', () => {
+      const result = interpretCommandResult('env -u FOO BAR=1 ruff check .', 1, 'F401', '')
+      expect(result.isError).toBe(false)
+    })
+
+    test('env -i pytest exit 1 = failing tests reported (boolean flag, not error)', () => {
+      const result = interpretCommandResult('env -i pytest', 1, '1 failed', '')
+      expect(result.isError).toBe(false)
+    })
+
+    test('env -- ruff check . exit 1 = violations (end-of-options marker, not error)', () => {
+      const result = interpretCommandResult('env -- ruff check .', 1, 'F401', '')
+      expect(result.isError).toBe(false)
+    })
+
+    test('env -C /src ruff check . exit 1 = violations (value-taking --chdir, not error)', () => {
+      const result = interpretCommandResult('env -C /src ruff check .', 1, 'F401', '')
+      expect(result.isError).toBe(false)
+    })
+
+    test('env then wrapper: env CI=1 uvx ruff exit 1 = violations (not error)', () => {
+      const result = interpretCommandResult('env CI=1 uvx ruff check .', 1, 'F401', '')
+      expect(result.isError).toBe(false)
+    })
+
+    test('env-prefixed non-linter still errors on exit 1 (FOO=1 python script.py)', () => {
+      const result = interpretCommandResult('FOO=1 python script.py', 1, '', 'Traceback')
+      expect(result.isError).toBe(true)
+    })
+
+    test('compound: cd && CI=1 eslint unwraps env prefix on last command (not error)', () => {
+      const result = interpretCommandResult('cd src && CI=1 eslint .', 1, 'error', '')
+      expect(result.isError).toBe(false)
+    })
   })
 
   // --- systemctl, apt, docker (real-world commands) ---

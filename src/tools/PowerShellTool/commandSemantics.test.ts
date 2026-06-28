@@ -129,6 +129,30 @@ describe('interpretCommandResult (PowerShell)', () => {
       ).toBe(false)
     })
 
+    test('uvx --python 3.12 ruff skips the value-taking flag (exit 1 = not error)', () => {
+      expect(
+        interpretCommandResult('uvx --python 3.12 ruff check .', 1, 'F401', '').isError,
+      ).toBe(false)
+    })
+
+    test('uvx --env-file .env ruff skips the value-taking flag (exit 1 = not error)', () => {
+      expect(
+        interpretCommandResult('uvx --env-file .env ruff check .', 1, 'F401', '').isError,
+      ).toBe(false)
+    })
+
+    test('uvx --cache-dir /tmp ruff skips the value-taking flag (exit 1 = not error)', () => {
+      expect(
+        interpretCommandResult('uvx --cache-dir /tmp ruff check .', 1, 'F401', '').isError,
+      ).toBe(false)
+    })
+
+    test('pipx run --python 3.12 ruff skips the value-taking flag (exit 1 = not error)', () => {
+      expect(
+        interpretCommandResult('pipx run --python 3.12 ruff check .', 1, 'F401', '').isError,
+      ).toBe(false)
+    })
+
     test('Set-Location src && ruff check unwraps the last command (exit 1 = not error)', () => {
       expect(
         interpretCommandResult('Set-Location src && ruff check .', 1, 'F401', '').isError,
@@ -160,6 +184,42 @@ describe('interpretCommandResult (PowerShell)', () => {
       expect(
         interpretCommandResult('Set-Location src\nruff check .', 1, 'F401', '').isError,
       ).toBe(false)
+    })
+  })
+
+  // env-prefixes / the `env` utility are a POSIX form, reachable from PowerShell
+  // via Git-for-Windows / WSL-style invocations. Mirrors the Bash suite.
+  describe('environment-variable prefixes and the env utility', () => {
+    test('PYTHONPATH=. pytest exit 1 = failing tests reported (not error)', () => {
+      expect(interpretCommandResult('PYTHONPATH=. pytest tests/', 1, '1 failed', '').isError).toBe(false)
+    })
+
+    test('CI=1 eslint src/ exit 1 = violations reported (not error)', () => {
+      expect(interpretCommandResult('CI=1 eslint src/', 1, 'no-unused-vars', '').isError).toBe(false)
+    })
+
+    test('env RUFF_CACHE_DIR=. ruff check . exit 1 = violations (not error)', () => {
+      expect(interpretCommandResult('env RUFF_CACHE_DIR=. ruff check .', 1, 'F401', '').isError).toBe(false)
+    })
+
+    test('env -u FOO BAR=1 ruff exit 1 = violations (not error)', () => {
+      expect(interpretCommandResult('env -u FOO BAR=1 ruff check .', 1, 'F401', '').isError).toBe(false)
+    })
+
+    test('env -i pytest exit 1 = failing tests reported (boolean flag, not error)', () => {
+      expect(interpretCommandResult('env -i pytest', 1, '1 failed', '').isError).toBe(false)
+    })
+
+    test('env -- ruff check . exit 1 = violations (end-of-options marker, not error)', () => {
+      expect(interpretCommandResult('env -- ruff check .', 1, 'F401', '').isError).toBe(false)
+    })
+
+    test('env then wrapper: env CI=1 uvx ruff exit 1 = violations (not error)', () => {
+      expect(interpretCommandResult('env CI=1 uvx ruff check .', 1, 'F401', '').isError).toBe(false)
+    })
+
+    test('env-prefixed non-linter still errors on exit 1 (FOO=1 python script.py)', () => {
+      expect(interpretCommandResult('FOO=1 python script.py', 1, '', 'Traceback').isError).toBe(true)
     })
   })
 })
